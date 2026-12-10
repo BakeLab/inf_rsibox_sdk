@@ -28,8 +28,7 @@ classifiers = [
 [project.urls]
 Homepage = "https://rsibox.ai"
 Documentation = "https://rsibox.ai"
-Repository = "https://github.com/BakeLab/inf_rsibox_sdk"
-Issues = "https://github.com/BakeLab/inf_rsibox_sdk/issues"
+Contact = "https://bakeai.inc/contact/"
 
 [project.optional-dependencies]
 harbor = [
