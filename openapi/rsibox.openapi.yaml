@@ -1,0 +1,1800 @@
+openapi: 3.0.3
+info:
+  title: RSIBox Public API
+  version: 1.4.0
+  description: >-
+    Public HTTP contract for RSIBox compute sandboxes (/compute/*), account and
+    project discovery (/v1/*), and BYO node management (/v1/nodes*).
+    Every response includes X-Request-Id. Compute errors return
+    {"error":{"code","detail","details"?}} with X-BB-Error-Code; account errors
+    return {"error","message","field"?}. Automatic retries apply only to HTTP
+    429, 502, or 503 responses carrying a Retry-After header.
+servers:
+  - url: https://rsibox.ai
+    description: RSIBox production gateway
+security:
+  - bearerAuth: []
+tags:
+  - name: compute
+    description: Sandbox lifecycle, execution, networking, telemetry, and files
+  - name: discovery
+    description: Identity, projects, offers, prices, hardware, and credits
+  - name: nodes
+    description: Bring-your-own (BYO) node enrollment and pool management
+
+paths:
+  # ── Compute (/compute/*) ────────────────────────────────────────────────────
+
+  /compute/healthz:
+    get:
+      operationId: computeHealth
+      tags: [compute]
+      summary: Check compute backend availability and hosted capabilities
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+      responses:
+        '200':
+          description: Compute backend health and supported features
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComputeHealthResponse'
+        '401':
+          $ref: '#/components/responses/ComputeError'
+        '409':
+          $ref: '#/components/responses/ComputeError'
+        '503':
+          $ref: '#/components/responses/ComputeError'
+
+  /compute/v1/sandboxes:
+    post:
+      operationId: createSandbox
+      tags: [compute]
+      summary: Create a priced sandbox VM
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSandboxRequest'
+      responses:
+        '200':
+          description: Admitted sandbox record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxResponse'
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '401':
+          $ref: '#/components/responses/ComputeError'
+        '402':
+          $ref: '#/components/responses/ComputeError'
+        '403':
+          $ref: '#/components/responses/ComputeError'
+        '409':
+          $ref: '#/components/responses/ComputeError'
+        '410':
+          $ref: '#/components/responses/ComputeError'
+        '413':
+          $ref: '#/components/responses/ComputeError'
+        '429':
+          $ref: '#/components/responses/ComputeError'
+        '502':
+          $ref: '#/components/responses/ComputeError'
+        '503':
+          $ref: '#/components/responses/ComputeError'
+        '504':
+          $ref: '#/components/responses/ComputeError'
+    get:
+      operationId: listSandboxes
+      tags: [compute]
+      summary: List live sandboxes in the selected project
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: state
+          in: query
+          style: form
+          explode: true
+          schema:
+            type: array
+            items:
+              type: string
+        - name: runtime
+          in: query
+          schema:
+            $ref: '#/components/schemas/SandboxRuntime'
+      responses:
+        '200':
+          description: Paginated sandbox list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxListResponse'
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '401':
+          $ref: '#/components/responses/ComputeError'
+        '409':
+          $ref: '#/components/responses/ComputeError'
+
+  /compute/v1/sandboxes/by-create-key:
+    get:
+      operationId: getSandboxByCreateKey
+      tags: [compute]
+      summary: Recover an uncertain sandbox creation by its Idempotency-Key
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - name: key
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Live sandbox record for the original create key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxResponse'
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+        '409':
+          $ref: '#/components/responses/ComputeError'
+        '410':
+          $ref: '#/components/responses/ComputeError'
+        '503':
+          $ref: '#/components/responses/ComputeError'
+
+  /compute/v1/sandboxes/{sandbox_id}:
+    get:
+      operationId: getSandbox
+      tags: [compute]
+      summary: Get the current sandbox record
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/SandboxID'
+      responses:
+        '200':
+          description: Current sandbox record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxResponse'
+        '401':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+
+  /compute/v1/sandboxes/{sandbox_id}/wait:
+    get:
+      operationId: waitSandbox
+      tags: [compute]
+      summary: Long-poll for a sandbox lifecycle state change
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/SandboxID'
+        - name: while_state
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: wait_s
+          in: query
+          schema:
+            type: number
+            minimum: 0
+            maximum: 25
+            default: 25
+      responses:
+        '200':
+          description: Latest sandbox snapshot after state change or timeout
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxResponse'
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+
+  /compute/v1/sandboxes/{sandbox_id}/gpu:
+    get:
+      operationId: getSandboxGPUStatus
+      tags: [compute]
+      summary: Get latest per-GPU utilization and VRAM telemetry
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/SandboxID'
+      responses:
+        '200':
+          description: Latest GPU device samples
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxGPUStatus'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+
+  /compute/v1/sandboxes/{sandbox_id}/events:
+    get:
+      operationId: getSandboxEvents
+      tags: [compute]
+      summary: Get sandbox lifecycle state-change history
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/SandboxID'
+        - name: after_seq
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - name: wait_s
+          in: query
+          schema:
+            type: number
+            minimum: 0
+            maximum: 25
+            default: 0
+      responses:
+        '200':
+          description: Retained lifecycle events after after_seq
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxLifecycleEventsResponse'
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+
+  /compute/v1/sandboxes/{sandbox_id}/network:
+    post:
+      operationId: setSandboxNetwork
+      tags: [compute]
+      summary: Update sandbox egress policy and optionally wait for confirmation
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/SandboxID'
+        - name: wait_s
+          in: query
+          schema:
+            type: number
+            minimum: 0
+            maximum: 25
+            default: 0
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SandboxNetworkRequest'
+      responses:
+        '200':
+          description: Confirmed or queued network state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxNetworkResponse'
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+        '502':
+          $ref: '#/components/responses/ComputeError'
+        '504':
+          $ref: '#/components/responses/ComputeError'
+
+  /compute/v1/sandboxes/{sandbox_id}/stop:
+    post:
+      operationId: stopSandbox
+      tags: [compute]
+      summary: Permanently stop a sandbox and discard its disk
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/SandboxID'
+      responses:
+        '200':
+          description: Stop accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SandboxStopResponse'
+        '403':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+
+  /compute/v1/sandboxes/{sandbox_id}/exec:
+    post:
+      operationId: execSandbox
+      tags: [compute]
+      summary: Execute a command inside a running sandbox
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/SandboxID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecSandboxRequest'
+      responses:
+        '200':
+          description: Execution created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecCreatedResponse'
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+        '409':
+          $ref: '#/components/responses/ComputeError'
+
+  /compute/v1/execs/{exec_id}:
+    get:
+      operationId: getExec
+      tags: [compute]
+      summary: Get execution status and exit code
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/ExecID'
+        - name: wait_s
+          in: query
+          schema:
+            type: number
+            minimum: 0
+            maximum: 25
+            default: 0
+      responses:
+        '200':
+          description: Execution status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecResponse'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+
+  /compute/v1/execs/{exec_id}/output:
+    get:
+      operationId: getExecOutput
+      tags: [compute]
+      summary: Read resumable stdout and stderr pages with completion state
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/ExecID'
+        - name: stdout_since
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - name: stderr_since
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - name: wait_s
+          in: query
+          schema:
+            type: number
+            minimum: 0
+            maximum: 25
+            default: 0
+      responses:
+        '200':
+          description: Execution status, log pages, and output completion flag
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecOutputResponse'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+
+  /compute/v1/sandboxes/{sandbox_id}/files:
+    post:
+      operationId: putSandboxFile
+      tags: [compute]
+      summary: Stream a multipart file upload into the guest
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/SandboxID'
+        - name: X-BB-File-Path
+          in: header
+          required: true
+          description: File path relative to the guest root (for example tmp/example.bin).
+          schema:
+            type: string
+        - name: X-BB-File-Mode
+          in: header
+          description: Optional POSIX permissions as a decimal integer (0-511).
+          schema:
+            type: string
+        - name: X-BB-File-Size
+          in: header
+          description: Optional source byte length for server verification.
+          schema:
+            type: string
+        - name: X-BB-File-SHA256
+          in: header
+          description: Optional 64-character hex SHA-256 digest for server verification.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  x-go-type: "[]byte"
+      responses:
+        '200':
+          description: Upload receipt emitted after verified atomic replacement
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FilePutResponse'
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+    get:
+      operationId: getSandboxFile
+      tags: [compute]
+      summary: Stream a guest file with a trailing JSON integrity receipt
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/SandboxID'
+        - name: path
+          in: query
+          required: true
+          description: File path relative to the guest root (for example tmp/example.bin).
+          schema:
+            type: string
+      responses:
+        '200':
+          description: >-
+            multipart/mixed stream containing an application/octet-stream file part
+            followed by a trailing application/json FileDownloadReceipt part.
+          content:
+            multipart/mixed:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+
+  # ── Discovery (/v1/*) ───────────────────────────────────────────────────────
+
+  /v1/me:
+    get:
+      operationId: getMe
+      tags: [discovery]
+      summary: Get the authenticated user, organization, and credential scope
+      responses:
+        '200':
+          description: Authenticated principal details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResponse'
+        '401':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/projects:
+    get:
+      operationId: listProjects
+      tags: [discovery]
+      summary: List projects accessible to the current credential
+      responses:
+        '200':
+          description: Project list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectListResponse'
+        '401':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/projects/{slug}/offers:
+    get:
+      operationId: getProjectOffers
+      tags: [discovery]
+      summary: Get offered GPU models/classes, per-GPU ratios, and team limits
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Project offers and limits
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectOffersResponse'
+        '400':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/prices:
+    get:
+      operationId: listPrices
+      tags: [discovery]
+      summary: List current resource prices and coarse GPU availability
+      parameters:
+        - name: project
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Current price list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PriceListResponse'
+        '404':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/hardware:
+    get:
+      operationId: listHardware
+      tags: [discovery]
+      summary: List offered hardware profiles for a project
+      parameters:
+        - name: project
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Deduplicated hardware profiles
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HardwareListResponse'
+        '404':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/credits:
+    get:
+      operationId: getCredits
+      tags: [discovery]
+      summary: Get organization credit balance, recent ledger, and 24h burn
+      responses:
+        '200':
+          description: Credit balance and usage summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreditsResponse'
+        '401':
+          $ref: '#/components/responses/AccountError'
+
+  # ── BYO Nodes (/v1/nodes*) ──────────────────────────────────────────────────
+
+  /v1/nodes/enroll-ticket:
+    post:
+      operationId: createNodeEnrollTicket
+      tags: [nodes]
+      summary: Issue or reissue a short-lived BYO node enrollment ticket
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateNodeEnrollTicketRequest'
+      responses:
+        '201':
+          description: Enrollment ticket created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeEnrollTicketResponse'
+        '400':
+          $ref: '#/components/responses/AccountError'
+        '403':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+        '409':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/nodes:
+    get:
+      operationId: listEnrolledNodes
+      tags: [nodes]
+      summary: List enrolled BYO nodes for an organization or project
+      parameters:
+        - name: org
+          in: query
+          schema:
+            type: string
+        - name: project
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Enrolled BYO nodes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EnrolledNodeListResponse'
+        '403':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/nodes/{node}/projects:
+    put:
+      operationId: setNodeProjects
+      tags: [nodes]
+      summary: Replace the projects allowed to schedule on an enrolled BYO node
+      parameters:
+        - name: node
+          in: path
+          required: true
+          description: Node ID or short node name.
+          schema:
+            type: string
+        - name: org
+          in: query
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetNodeProjectsRequest'
+      responses:
+        '200':
+          description: Updated node project access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SetNodeProjectsResponse'
+        '400':
+          $ref: '#/components/responses/AccountError'
+        '403':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+        '502':
+          $ref: '#/components/responses/AccountError'
+
+  /v1/nodes/{node}:
+    delete:
+      operationId: unenrollNode
+      tags: [nodes]
+      summary: Unenroll an organization-owned BYO node
+      parameters:
+        - name: node
+          in: path
+          required: true
+          description: Node ID or short node name.
+          schema:
+            type: string
+        - name: org
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Node unenrolled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnenrollNodeResponse'
+        '403':
+          $ref: '#/components/responses/AccountError'
+        '404':
+          $ref: '#/components/responses/AccountError'
+        '409':
+          $ref: '#/components/responses/AccountError'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: RSIBox API key (rsi_...) or CLI session bearer token.
+
+  parameters:
+    ProjectHeader:
+      name: X-Breadboard-Project
+      in: header
+      required: false
+      description: RSIBox project slug. Defaults to the key's bound project or "default".
+      schema:
+        type: string
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Durable project-scoped idempotency key (^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$).
+      schema:
+        type: string
+    SandboxID:
+      name: sandbox_id
+      in: path
+      required: true
+      schema:
+        type: string
+    ExecID:
+      name: exec_id
+      in: path
+      required: true
+      schema:
+        type: string
+
+  responses:
+    ComputeError:
+      description: Compute API error envelope
+      headers:
+        X-BB-Error-Code:
+          schema:
+            type: string
+        X-Request-Id:
+          schema:
+            type: string
+        Retry-After:
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ComputeErrorResponse'
+    AccountError:
+      description: Account/discovery API error envelope
+      headers:
+        X-Request-Id:
+          schema:
+            type: string
+        Retry-After:
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AccountErrorResponse'
+
+  schemas:
+    # ── Errors ────────────────────────────────────────────────────────────────
+
+    ComputeErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          $ref: '#/components/schemas/ComputeErrorBody'
+
+    ComputeErrorBody:
+      type: object
+      required: [code, detail]
+      properties:
+        code:
+          type: string
+        detail:
+          type: string
+        details:
+          $ref: '#/components/schemas/GpuRatioDetails'
+
+    AccountErrorResponse:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+        message:
+          type: string
+        field:
+          type: string
+        details:
+          $ref: '#/components/schemas/GpuRatioDetails'
+
+    ResourceLimits:
+      type: object
+      required: [vcpus, memory_mb, disk_mb]
+      properties:
+        vcpus:
+          type: integer
+        memory_mb:
+          type: integer
+          format: int64
+        disk_mb:
+          type: integer
+          format: int64
+
+    GpuRatioLimitEntry:
+      type: object
+      required: [vcpus, memory_mb, disk_mb, exceeded]
+      properties:
+        vcpus:
+          type: integer
+        memory_mb:
+          type: integer
+          format: int64
+        disk_mb:
+          type: integer
+          format: int64
+        exceeded:
+          type: array
+          items:
+            type: string
+
+    GpuRatioDetails:
+      type: object
+      required: [gpu_count, requested, limits]
+      properties:
+        gpu_count:
+          type: integer
+        requested:
+          $ref: '#/components/schemas/ResourceLimits'
+        limits:
+          type: array
+          items:
+            $ref: '#/components/schemas/GpuRatioLimitEntry'
+
+    # ── Compute Schemas ───────────────────────────────────────────────────────
+
+    ComputeHealthResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        sandbox_features:
+          type: array
+          items:
+            type: string
+
+    SandboxRuntime:
+      type: string
+      enum:
+        - sandbox-vm
+
+    SandboxNetworkMode:
+      type: string
+      enum:
+        - gateway
+        - none
+
+    AcceleratorClass:
+      type: string
+      enum:
+        - cuda
+        - rocm
+        - xpu
+        - mps
+
+    AcceleratorRequest:
+      type: object
+      properties:
+        model:
+          type: string
+          description: Short GPU catalog name (e.g. rtx5080, rtxpro6000maxq).
+        class:
+          $ref: '#/components/schemas/AcceleratorClass'
+        count:
+          type: integer
+          minimum: 1
+          default: 1
+
+    CpuRequest:
+      type: object
+      properties:
+        vcpus:
+          type: integer
+          minimum: 1
+        memory_mb:
+          type: integer
+          format: int64
+          minimum: 1
+        memory_limit_mb:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 524288
+        exclusive:
+          type: boolean
+          description: Dedicated host CPU cores (defaults to true on hosted RSIBox).
+
+    HardwareRequest:
+      type: object
+      properties:
+        profile:
+          type: string
+          description: Exact hardware profile hash from GET /v1/hardware or a sandbox record.
+        cpu_model:
+          type: string
+        cpu_sockets:
+          type: integer
+          minimum: 1
+        memory_channels:
+          type: integer
+          minimum: 1
+        memory_speed_mhz:
+          type: integer
+          minimum: 1
+
+    HardwareCPU:
+      type: object
+      required: [arch]
+      properties:
+        arch:
+          type: string
+
+    Hardware:
+      type: object
+      required: [profile, cpu_model, cpu_sockets, gpu_model, memory_channels, memory_speed_mhz]
+      properties:
+        profile:
+          type: string
+          nullable: true
+        cpu:
+          $ref: '#/components/schemas/HardwareCPU'
+        cpu_model:
+          type: string
+          nullable: true
+        cpu_sockets:
+          type: integer
+          nullable: true
+        gpu_model:
+          type: string
+          nullable: true
+        peer_group:
+          type: string
+          nullable: true
+        memory_channels:
+          type: integer
+          nullable: true
+        memory_speed_mhz:
+          type: integer
+          nullable: true
+
+    SandboxIngress:
+      type: object
+      required: [ports, allow_cidrs]
+      properties:
+        ports:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            type: integer
+            minimum: 1
+            maximum: 65535
+        allow_cidrs:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            type: string
+
+    SandboxTunnel:
+      type: object
+      required: [port, host, tls_port]
+      properties:
+        port:
+          type: integer
+        host:
+          type: string
+        tls_port:
+          type: integer
+
+    SandboxSpecRequest:
+      type: object
+      properties:
+        runtime:
+          $ref: '#/components/schemas/SandboxRuntime'
+        cpu:
+          $ref: '#/components/schemas/CpuRequest'
+        accelerator:
+          $ref: '#/components/schemas/AcceleratorRequest'
+        disk_mb:
+          type: integer
+          format: int64
+          minimum: 1
+        network:
+          $ref: '#/components/schemas/SandboxNetworkMode'
+        allowed_hosts:
+          type: array
+          items:
+            type: string
+        life:
+          type: string
+          description: Lifetime from first running state (e.g. 30m, 2h, 7d).
+        hardware:
+          $ref: '#/components/schemas/HardwareRequest'
+        ingress:
+          $ref: '#/components/schemas/SandboxIngress'
+
+    CreateSandboxRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        spec:
+          $ref: '#/components/schemas/SandboxSpecRequest'
+
+    SandboxCpuSpec:
+      type: object
+      properties:
+        vcpus:
+          type: integer
+        memory_mb:
+          type: integer
+          format: int64
+        memory_limit_mb:
+          type: integer
+          format: int64
+          nullable: true
+        exclusive:
+          type: boolean
+
+    SandboxSpec:
+      type: object
+      required: [runtime, cpu, disk_mb, network]
+      properties:
+        runtime:
+          $ref: '#/components/schemas/SandboxRuntime'
+        cpu:
+          $ref: '#/components/schemas/SandboxCpuSpec'
+        accelerator:
+          $ref: '#/components/schemas/AcceleratorRequest'
+          nullable: true
+        disk_mb:
+          type: integer
+          format: int64
+        network:
+          $ref: '#/components/schemas/SandboxNetworkMode'
+        allowed_hosts:
+          type: array
+          items:
+            type: string
+        life:
+          type: string
+        expires_ms:
+          type: integer
+          format: int64
+        ingress:
+          $ref: '#/components/schemas/SandboxIngress'
+
+    SandboxResponse:
+      type: object
+      required:
+        - id
+        - name
+        - project_id
+        - state
+        - lifecycle_seq
+        - state_reason_code
+        - state_reason
+        - state_changed_ms
+        - created_ms
+        - terminated_ms
+        - retry_count
+        - network
+        - allowed_hosts
+        - spec
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        project_id:
+          type: string
+        state:
+          type: string
+          description: Lifecycle state (requested, queued, starting, running, terminating, terminated, failed).
+        lifecycle_seq:
+          type: integer
+          format: int64
+        state_reason_code:
+          type: string
+          nullable: true
+        state_reason:
+          type: string
+          nullable: true
+        state_changed_ms:
+          type: integer
+          format: int64
+        created_ms:
+          type: integer
+          format: int64
+        terminated_ms:
+          type: integer
+          format: int64
+          nullable: true
+        retry_count:
+          type: integer
+        network:
+          $ref: '#/components/schemas/SandboxNetworkMode'
+        allowed_hosts:
+          type: array
+          items:
+            type: string
+        hardware:
+          $ref: '#/components/schemas/Hardware'
+          nullable: true
+        tunnels:
+          type: array
+          items:
+            $ref: '#/components/schemas/SandboxTunnel'
+        region:
+          type: string
+          nullable: true
+          description: Optional placement region identifier (1.4.0+).
+        spec:
+          $ref: '#/components/schemas/SandboxSpec'
+
+    SandboxListResponse:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SandboxResponse'
+        next_cursor:
+          type: string
+          nullable: true
+
+    SandboxGPUTelemetry:
+      type: object
+      required: [model]
+      properties:
+        model:
+          type: string
+        utilization_ratio:
+          type: number
+          format: double
+        memory_used_bytes:
+          type: integer
+          format: int64
+        memory_total_bytes:
+          type: integer
+          format: int64
+        sampled_ms:
+          type: integer
+          format: int64
+        peer_group:
+          type: string
+          nullable: true
+
+    SandboxGPUStatus:
+      type: object
+      required: [observed_ms, devices]
+      properties:
+        observed_ms:
+          type: integer
+          format: int64
+        devices:
+          type: array
+          items:
+            $ref: '#/components/schemas/SandboxGPUTelemetry'
+
+    SandboxLifecycleEvent:
+      type: object
+      required: [seq, ts_ms, state, reason_code, reason]
+      properties:
+        seq:
+          type: integer
+          format: int64
+        ts_ms:
+          type: integer
+          format: int64
+        state:
+          type: string
+        reason_code:
+          type: string
+          nullable: true
+        reason:
+          type: string
+          nullable: true
+
+    SandboxLifecycleEventsResponse:
+      type: object
+      required: [items, truncated]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SandboxLifecycleEvent'
+        truncated:
+          type: boolean
+
+    SandboxNetworkRequest:
+      type: object
+      required: [network]
+      properties:
+        network:
+          $ref: '#/components/schemas/SandboxNetworkMode'
+        allowed_hosts:
+          type: array
+          items:
+            type: string
+
+    SandboxNetworkResponse:
+      type: object
+      required: [sandbox_id, network, allowed_hosts]
+      properties:
+        sandbox_id:
+          type: string
+        network:
+          $ref: '#/components/schemas/SandboxNetworkMode'
+        allowed_hosts:
+          type: array
+          items:
+            type: string
+
+    SandboxStopResponse:
+      type: object
+      required: [sandbox_id, state]
+      properties:
+        sandbox_id:
+          type: string
+        state:
+          type: string
+
+    ExecSandboxRequest:
+      type: object
+      required: [cmd]
+      properties:
+        cmd:
+          type: array
+          minItems: 1
+          items:
+            type: string
+        cwd:
+          type: string
+        env:
+          type: object
+          additionalProperties:
+            type: string
+        user:
+          type: string
+        timeout_s:
+          type: integer
+          minimum: 1
+
+    ExecCreatedResponse:
+      type: object
+      required: [exec_id, run_id]
+      properties:
+        exec_id:
+          type: string
+        run_id:
+          type: string
+
+    ExecResponse:
+      type: object
+      required: [exec_id, run_id, sandbox_id, state, exit_code, oom_killed]
+      properties:
+        exec_id:
+          type: string
+        run_id:
+          type: string
+        sandbox_id:
+          type: string
+        state:
+          type: string
+        exit_code:
+          type: integer
+          nullable: true
+        oom_killed:
+          type: boolean
+          nullable: true
+
+    LogSegment:
+      type: object
+      required: [id, ts_ms, timestamp, data]
+      properties:
+        id:
+          type: integer
+          format: int64
+        ts_ms:
+          type: integer
+          format: int64
+        timestamp:
+          type: string
+          format: date-time
+        data:
+          type: string
+
+    LogPage:
+      type: object
+      required: [segments, next_since]
+      properties:
+        segments:
+          type: array
+          items:
+            $ref: '#/components/schemas/LogSegment'
+        next_since:
+          type: integer
+          format: int64
+
+    ExecOutputResponse:
+      type: object
+      required: [exec, stdout, stderr, output_complete]
+      properties:
+        exec:
+          $ref: '#/components/schemas/ExecResponse'
+        stdout:
+          $ref: '#/components/schemas/LogPage'
+        stderr:
+          $ref: '#/components/schemas/LogPage'
+        output_complete:
+          type: boolean
+
+    FilePutResponse:
+      type: object
+      required: [size, sha256]
+      properties:
+        size:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+
+    FileDownloadReceipt:
+      type: object
+      required: [size, sha256]
+      properties:
+        size:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+
+    # ── Discovery Schemas ─────────────────────────────────────────────────────
+
+    UserSummary:
+      type: object
+      required: [id, email, name]
+      properties:
+        id:
+          type: string
+        email:
+          type: string
+        name:
+          type: string
+
+    OrganizationSummary:
+      type: object
+      required: [id, name, slug, role]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        slug:
+          type: string
+        role:
+          type: string
+          nullable: true
+        byo_fleets_enabled:
+          type: boolean
+        fleets_visible:
+          type: boolean
+
+    MeResponse:
+      type: object
+      required: [user, organization, project_id, via]
+      properties:
+        user:
+          $ref: '#/components/schemas/UserSummary'
+          nullable: true
+        organization:
+          $ref: '#/components/schemas/OrganizationSummary'
+          nullable: true
+        project_id:
+          type: string
+          nullable: true
+        via:
+          type: string
+        staff:
+          type: boolean
+
+    Project:
+      type: object
+      required: [id, slug, name, created_at, active_sandboxes, api_keys, spent_30d_micro]
+      properties:
+        id:
+          type: string
+        slug:
+          type: string
+        name:
+          type: string
+        created_at:
+          type: integer
+          format: int64
+        active_sandboxes:
+          type: integer
+          format: int64
+        api_keys:
+          type: integer
+          format: int64
+        spent_30d_micro:
+          type: integer
+          format: int64
+
+    ProjectListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Project'
+
+    ProjectGPUOffers:
+      type: object
+      required: [models, classes, offered, per_gpu_limits]
+      properties:
+        models:
+          type: array
+          items:
+            type: string
+        classes:
+          type: array
+          items:
+            type: string
+        offered:
+          type: array
+          items:
+            type: string
+        per_gpu_limits:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResourceLimits'
+
+    ProjectLimits:
+      type: object
+      required: [max_sandboxes, max_accelerators, max_vcpus, max_memory_mb, max_life_seconds]
+      properties:
+        max_sandboxes:
+          type: integer
+          format: int64
+        max_accelerators:
+          type: integer
+          format: int64
+          nullable: true
+        max_vcpus:
+          type: integer
+          format: int64
+          nullable: true
+        max_memory_mb:
+          type: integer
+          format: int64
+          nullable: true
+        max_life_seconds:
+          type: integer
+          format: int64
+          nullable: true
+
+    ProjectOffersResponse:
+      type: object
+      required: [project, gpus, limits]
+      properties:
+        project:
+          type: string
+        gpus:
+          $ref: '#/components/schemas/ProjectGPUOffers'
+        limits:
+          $ref: '#/components/schemas/ProjectLimits'
+
+    GpuAvailability:
+      type: string
+      enum:
+        - low
+        - mid
+        - high
+
+    PriceItem:
+      type: object
+      required: [sku, kind, label, unit, micro_per_hour]
+      properties:
+        sku:
+          type: string
+        kind:
+          type: string
+        label:
+          type: string
+        unit:
+          type: string
+        micro_per_hour:
+          type: integer
+          format: int64
+        availability:
+          $ref: '#/components/schemas/GpuAvailability'
+          nullable: true
+
+    PriceListResponse:
+      type: object
+      required: [currency, credits_per_usd, items]
+      properties:
+        currency:
+          type: string
+        credits_per_usd:
+          type: number
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PriceItem'
+
+    HardwareListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Hardware'
+
+    CreditExpiry:
+      type: object
+      required: [expires_at, amount_micro]
+      properties:
+        expires_at:
+          type: integer
+          format: int64
+        amount_micro:
+          type: integer
+          format: int64
+
+    CreditLedgerEntry:
+      type: object
+      required: [id, kind, amount_micro, note, created_at, expires_at, remaining_micro]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+        amount_micro:
+          type: integer
+          format: int64
+        note:
+          type: string
+          nullable: true
+        created_at:
+          type: integer
+          format: int64
+        expires_at:
+          type: integer
+          format: int64
+          nullable: true
+        remaining_micro:
+          type: integer
+          format: int64
+          nullable: true
+
+    CreditsResponse:
+      type: object
+      required: [spent_last_24h_micro]
+      properties:
+        project_id:
+          type: string
+        next_expiry:
+          $ref: '#/components/schemas/CreditExpiry'
+          nullable: true
+        balance_micro:
+          type: integer
+          format: int64
+        balance:
+          type: number
+          format: double
+        granted_micro:
+          type: integer
+          format: int64
+        spent_last_24h_micro:
+          type: integer
+          format: int64
+        my_spent_30d_micro:
+          type: integer
+          format: int64
+        ledger:
+          type: array
+          items:
+            $ref: '#/components/schemas/CreditLedgerEntry'
+
+    # ── BYO Node Schemas ──────────────────────────────────────────────────────
+
+    CreateNodeEnrollTicketRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        org:
+          type: string
+        project:
+          type: string
+        reissue:
+          type: boolean
+
+    NodeEnrollTicketResponse:
+      type: object
+      required: [node_id, name, organization, project, zone, endpoint, enroll_ticket, expires_at_ms]
+      properties:
+        node_id:
+          type: string
+        name:
+          type: string
+        organization:
+          type: string
+        project:
+          type: string
+        zone:
+          type: string
+        endpoint:
+          type: string
+        enroll_ticket:
+          type: string
+        expires_at_ms:
+          type: integer
+          format: int64
+
+    EnrolledNodeBox:
+      type: object
+      required: [id, name, state, project]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+          nullable: true
+        state:
+          type: string
+        project:
+          type: string
+
+    EnrolledNodeGPU:
+      type: object
+      required: [model, count]
+      properties:
+        model:
+          type: string
+        count:
+          type: integer
+
+    EnrolledNode:
+      type: object
+      required:
+        - node_id
+        - name
+        - organization
+        - project
+        - projects
+        - zone
+        - online
+        - last_seen_at_ms
+        - draining
+        - allocated_vcpus
+        - allocated_memory_mb
+        - boxes
+        - vcpus
+        - memory_mb
+        - gpus
+      properties:
+        node_id:
+          type: string
+        name:
+          type: string
+        organization:
+          type: string
+        project:
+          type: string
+          nullable: true
+        projects:
+          type: array
+          items:
+            type: string
+        zone:
+          type: string
+        online:
+          type: boolean
+        last_seen_at_ms:
+          type: integer
+          format: int64
+          nullable: true
+        draining:
+          type: boolean
+          nullable: true
+        allocated_vcpus:
+          type: integer
+          nullable: true
+        allocated_memory_mb:
+          type: integer
+          format: int64
+          nullable: true
+        boxes:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnrolledNodeBox'
+        vcpus:
+          type: integer
+        memory_mb:
+          type: integer
+          format: int64
+        gpus:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnrolledNodeGPU'
+
+    EnrolledNodeListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnrolledNode'
+
+    SetNodeProjectsRequest:
+      type: object
+      required: [projects]
+      properties:
+        projects:
+          type: array
+          items:
+            type: string
+
+    SetNodeProjectsResponse:
+      type: object
+      required: [node_id, projects]
+      properties:
+        node_id:
+          type: string
+        projects:
+          type: array
+          items:
+            type: string
+
+    UnenrollNodeResponse:
+      type: object
+      required: [node_id, name, status]
+      properties:
+        node_id:
+          type: string
+        name:
+          type: string
+        status:
+          type: string

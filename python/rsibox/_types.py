@@ -1,0 +1,514 @@
+"""Generated Python 3.11+ wire types from openapi/rsibox.openapi.yaml.
+
+Do not edit manually; run scripts/generate.sh.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import NotRequired, TypedDict
+
+
+class ComputeErrorResponse(TypedDict):
+    error: ComputeErrorBody
+
+
+class ComputeErrorBody(TypedDict):
+    code: str
+    detail: str
+    details: NotRequired[GpuRatioDetails]
+
+
+class AccountErrorResponse(TypedDict):
+    error: str
+    message: str
+    field: NotRequired[str]
+    details: NotRequired[GpuRatioDetails]
+
+
+class ResourceLimits(TypedDict):
+    vcpus: int
+    memory_mb: int
+    disk_mb: int
+
+
+class GpuRatioLimitEntry(TypedDict):
+    vcpus: int
+    memory_mb: int
+    disk_mb: int
+    exceeded: list[str]
+
+
+class GpuRatioDetails(TypedDict):
+    gpu_count: int
+    requested: ResourceLimits
+    limits: list[GpuRatioLimitEntry]
+
+
+class ComputeHealthResponse(TypedDict):
+    ok: bool
+    sandbox_features: NotRequired[list[str]]
+
+
+class SandboxRuntime(StrEnum):
+    sandbox_vm = "sandbox-vm"
+
+
+class SandboxNetworkMode(StrEnum):
+    gateway = "gateway"
+    none = "none"
+
+
+class AcceleratorClass(StrEnum):
+    cuda = "cuda"
+    rocm = "rocm"
+    xpu = "xpu"
+    mps = "mps"
+
+
+AcceleratorRequest = TypedDict(
+    "AcceleratorRequest",
+    {
+        "model": NotRequired[str],
+        "class": NotRequired[AcceleratorClass],
+        "count": NotRequired[int],
+    },
+)
+
+
+class CpuRequest(TypedDict):
+    vcpus: NotRequired[int]
+    memory_mb: NotRequired[int]
+    memory_limit_mb: NotRequired[int]
+    exclusive: NotRequired[bool]
+
+
+class HardwareRequest(TypedDict):
+    profile: NotRequired[str]
+    cpu_model: NotRequired[str]
+    cpu_sockets: NotRequired[int]
+    memory_channels: NotRequired[int]
+    memory_speed_mhz: NotRequired[int]
+
+
+class HardwareCPU(TypedDict):
+    arch: str
+
+
+class Hardware(TypedDict):
+    profile: str | None
+    cpu: NotRequired[HardwareCPU]
+    cpu_model: str | None
+    cpu_sockets: int | None
+    gpu_model: str | None
+    peer_group: NotRequired[str | None]
+    memory_channels: int | None
+    memory_speed_mhz: int | None
+
+
+class SandboxIngress(TypedDict):
+    ports: list[int]
+    allow_cidrs: list[str]
+
+
+class SandboxTunnel(TypedDict):
+    port: int
+    host: str
+    tls_port: int
+
+
+class SandboxSpecRequest(TypedDict):
+    runtime: NotRequired[SandboxRuntime]
+    cpu: NotRequired[CpuRequest]
+    accelerator: NotRequired[AcceleratorRequest]
+    disk_mb: NotRequired[int]
+    network: NotRequired[SandboxNetworkMode]
+    allowed_hosts: NotRequired[list[str]]
+    life: NotRequired[str]
+    hardware: NotRequired[HardwareRequest]
+    ingress: NotRequired[SandboxIngress]
+
+
+class CreateSandboxRequest(TypedDict):
+    name: NotRequired[str]
+    spec: NotRequired[SandboxSpecRequest]
+
+
+class SandboxCpuSpec(TypedDict):
+    vcpus: NotRequired[int]
+    memory_mb: NotRequired[int]
+    memory_limit_mb: NotRequired[int | None]
+    exclusive: NotRequired[bool]
+
+
+class SandboxSpec(TypedDict):
+    runtime: SandboxRuntime
+    cpu: SandboxCpuSpec
+    accelerator: NotRequired[AcceleratorRequest | None]
+    disk_mb: int
+    network: SandboxNetworkMode
+    allowed_hosts: NotRequired[list[str]]
+    life: NotRequired[str]
+    expires_ms: NotRequired[int]
+    ingress: NotRequired[SandboxIngress]
+
+
+class SandboxResponse(TypedDict):
+    id: str
+    name: str
+    project_id: str
+    state: str
+    lifecycle_seq: int
+    state_reason_code: str | None
+    state_reason: str | None
+    state_changed_ms: int
+    created_ms: int
+    terminated_ms: int | None
+    retry_count: int
+    network: SandboxNetworkMode
+    allowed_hosts: list[str]
+    hardware: NotRequired[Hardware | None]
+    tunnels: NotRequired[list[SandboxTunnel]]
+    region: NotRequired[str | None]
+    spec: SandboxSpec
+
+
+class SandboxListResponse(TypedDict):
+    items: list[SandboxResponse]
+    next_cursor: str | None
+
+
+class SandboxGPUTelemetry(TypedDict):
+    model: str
+    utilization_ratio: NotRequired[float]
+    memory_used_bytes: NotRequired[int]
+    memory_total_bytes: NotRequired[int]
+    sampled_ms: NotRequired[int]
+    peer_group: NotRequired[str | None]
+
+
+class SandboxGPUStatus(TypedDict):
+    observed_ms: int
+    devices: list[SandboxGPUTelemetry]
+
+
+class SandboxLifecycleEvent(TypedDict):
+    seq: int
+    ts_ms: int
+    state: str
+    reason_code: str | None
+    reason: str | None
+
+
+class SandboxLifecycleEventsResponse(TypedDict):
+    items: list[SandboxLifecycleEvent]
+    truncated: bool
+
+
+class SandboxNetworkRequest(TypedDict):
+    network: SandboxNetworkMode
+    allowed_hosts: NotRequired[list[str]]
+
+
+class SandboxNetworkResponse(TypedDict):
+    sandbox_id: str
+    network: SandboxNetworkMode
+    allowed_hosts: list[str]
+
+
+class SandboxStopResponse(TypedDict):
+    sandbox_id: str
+    state: str
+
+
+class ExecSandboxRequest(TypedDict):
+    cmd: list[str]
+    cwd: NotRequired[str]
+    env: NotRequired[dict[str, str]]
+    user: NotRequired[str]
+    timeout_s: NotRequired[int]
+
+
+class ExecCreatedResponse(TypedDict):
+    exec_id: str
+    run_id: str
+
+
+class ExecResponse(TypedDict):
+    exec_id: str
+    run_id: str
+    sandbox_id: str
+    state: str
+    exit_code: int | None
+    oom_killed: bool | None
+
+
+class LogSegment(TypedDict):
+    id: int
+    ts_ms: int
+    timestamp: str
+    data: str
+
+
+class LogPage(TypedDict):
+    segments: list[LogSegment]
+    next_since: int
+
+
+class ExecOutputResponse(TypedDict):
+    exec: ExecResponse
+    stdout: LogPage
+    stderr: LogPage
+    output_complete: bool
+
+
+class FilePutResponse(TypedDict):
+    size: int
+    sha256: str
+
+
+class FileDownloadReceipt(TypedDict):
+    size: int
+    sha256: str
+
+
+class UserSummary(TypedDict):
+    id: str
+    email: str
+    name: str
+
+
+class OrganizationSummary(TypedDict):
+    id: str
+    name: str
+    slug: str
+    role: str | None
+    byo_fleets_enabled: NotRequired[bool]
+    fleets_visible: NotRequired[bool]
+
+
+class MeResponse(TypedDict):
+    user: UserSummary | None
+    organization: OrganizationSummary | None
+    project_id: str | None
+    via: str
+    staff: NotRequired[bool]
+
+
+class Project(TypedDict):
+    id: str
+    slug: str
+    name: str
+    created_at: int
+    active_sandboxes: int
+    api_keys: int
+    spent_30d_micro: int
+
+
+class ProjectListResponse(TypedDict):
+    items: list[Project]
+
+
+class ProjectGPUOffers(TypedDict):
+    models: list[str]
+    classes: list[str]
+    offered: list[str]
+    per_gpu_limits: list[ResourceLimits]
+
+
+class ProjectLimits(TypedDict):
+    max_sandboxes: int
+    max_accelerators: int | None
+    max_vcpus: int | None
+    max_memory_mb: int | None
+    max_life_seconds: int | None
+
+
+class ProjectOffersResponse(TypedDict):
+    project: str
+    gpus: ProjectGPUOffers
+    limits: ProjectLimits
+
+
+class GpuAvailability(StrEnum):
+    low = "low"
+    mid = "mid"
+    high = "high"
+
+
+class PriceItem(TypedDict):
+    sku: str
+    kind: str
+    label: str
+    unit: str
+    micro_per_hour: int
+    availability: NotRequired[GpuAvailability | None]
+
+
+class PriceListResponse(TypedDict):
+    currency: str
+    credits_per_usd: float
+    items: list[PriceItem]
+
+
+class HardwareListResponse(TypedDict):
+    items: list[Hardware]
+
+
+class CreditExpiry(TypedDict):
+    expires_at: int
+    amount_micro: int
+
+
+class CreditLedgerEntry(TypedDict):
+    id: str
+    kind: str
+    amount_micro: int
+    note: str | None
+    created_at: int
+    expires_at: int | None
+    remaining_micro: int | None
+
+
+class CreditsResponse(TypedDict):
+    project_id: NotRequired[str]
+    next_expiry: NotRequired[CreditExpiry | None]
+    balance_micro: NotRequired[int]
+    balance: NotRequired[float]
+    granted_micro: NotRequired[int]
+    spent_last_24h_micro: int
+    my_spent_30d_micro: NotRequired[int]
+    ledger: NotRequired[list[CreditLedgerEntry]]
+
+
+class CreateNodeEnrollTicketRequest(TypedDict):
+    name: str
+    org: NotRequired[str]
+    project: NotRequired[str]
+    reissue: NotRequired[bool]
+
+
+class NodeEnrollTicketResponse(TypedDict):
+    node_id: str
+    name: str
+    organization: str
+    project: str
+    zone: str
+    endpoint: str
+    enroll_ticket: str
+    expires_at_ms: int
+
+
+class EnrolledNodeBox(TypedDict):
+    id: str
+    name: str | None
+    state: str
+    project: str
+
+
+class EnrolledNodeGPU(TypedDict):
+    model: str
+    count: int
+
+
+class EnrolledNode(TypedDict):
+    node_id: str
+    name: str
+    organization: str
+    project: str | None
+    projects: list[str]
+    zone: str
+    online: bool
+    last_seen_at_ms: int | None
+    draining: bool | None
+    allocated_vcpus: int | None
+    allocated_memory_mb: int | None
+    boxes: list[EnrolledNodeBox]
+    vcpus: int
+    memory_mb: int
+    gpus: list[EnrolledNodeGPU]
+
+
+class EnrolledNodeListResponse(TypedDict):
+    items: list[EnrolledNode]
+
+
+class SetNodeProjectsRequest(TypedDict):
+    projects: list[str]
+
+
+class SetNodeProjectsResponse(TypedDict):
+    node_id: str
+    projects: list[str]
+
+
+class UnenrollNodeResponse(TypedDict):
+    node_id: str
+    name: str
+    status: str
+
+
+__all__ = [
+    "ComputeErrorResponse",
+    "ComputeErrorBody",
+    "AccountErrorResponse",
+    "ResourceLimits",
+    "GpuRatioLimitEntry",
+    "GpuRatioDetails",
+    "ComputeHealthResponse",
+    "SandboxRuntime",
+    "SandboxNetworkMode",
+    "AcceleratorClass",
+    "AcceleratorRequest",
+    "CpuRequest",
+    "HardwareRequest",
+    "HardwareCPU",
+    "Hardware",
+    "SandboxIngress",
+    "SandboxTunnel",
+    "SandboxSpecRequest",
+    "CreateSandboxRequest",
+    "SandboxCpuSpec",
+    "SandboxSpec",
+    "SandboxResponse",
+    "SandboxListResponse",
+    "SandboxGPUTelemetry",
+    "SandboxGPUStatus",
+    "SandboxLifecycleEvent",
+    "SandboxLifecycleEventsResponse",
+    "SandboxNetworkRequest",
+    "SandboxNetworkResponse",
+    "SandboxStopResponse",
+    "ExecSandboxRequest",
+    "ExecCreatedResponse",
+    "ExecResponse",
+    "LogSegment",
+    "LogPage",
+    "ExecOutputResponse",
+    "FilePutResponse",
+    "FileDownloadReceipt",
+    "UserSummary",
+    "OrganizationSummary",
+    "MeResponse",
+    "Project",
+    "ProjectListResponse",
+    "ProjectGPUOffers",
+    "ProjectLimits",
+    "ProjectOffersResponse",
+    "GpuAvailability",
+    "PriceItem",
+    "PriceListResponse",
+    "HardwareListResponse",
+    "CreditExpiry",
+    "CreditLedgerEntry",
+    "CreditsResponse",
+    "CreateNodeEnrollTicketRequest",
+    "NodeEnrollTicketResponse",
+    "EnrolledNodeBox",
+    "EnrolledNodeGPU",
+    "EnrolledNode",
+    "EnrolledNodeListResponse",
+    "SetNodeProjectsRequest",
+    "SetNodeProjectsResponse",
+    "UnenrollNodeResponse",
+]

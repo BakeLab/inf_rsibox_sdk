@@ -1,0 +1,541 @@
+package rsibox_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/textproto"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
+	"github.com/BakeLab/inf_rsibox_sdk/go/gen"
+)
+
+func sampleSandbox(id, state string, netMode gen.SandboxNetworkMode, hosts []string) gen.SandboxResponse {
+	region := "us-west-1"
+	profile := "hw_01234567"
+	cpuModel := "epyc-9555"
+	sockets := 1
+	gpuModel := "rtx5080"
+	memCh := 12
+	memSpd := 6400
+	vcpus := 4
+	memMB := int64(8192)
+	excl := true
+	tunnels := []gen.SandboxTunnel{{Port: 8080, Host: "demo.example.net", TlsPort: 443}}
+	if hosts == nil {
+		hosts = []string{}
+	}
+	return gen.SandboxResponse{
+		Id:             id,
+		Name:           "demo",
+		ProjectId:      "default",
+		State:          state,
+		LifecycleSeq:   2,
+		StateChangedMs: 1700000001000,
+		CreatedMs:      1700000000000,
+		Network:        netMode,
+		AllowedHosts:   hosts,
+		Region:         &region,
+		Hardware: &gen.Hardware{
+			Profile:        &profile,
+			Cpu:            &gen.HardwareCPU{Arch: "x86_64"},
+			CpuModel:       &cpuModel,
+			CpuSockets:     &sockets,
+			GpuModel:       &gpuModel,
+			MemoryChannels: &memCh,
+			MemorySpeedMhz: &memSpd,
+		},
+		Tunnels: &tunnels,
+		Spec: gen.SandboxSpec{
+			Runtime: gen.SandboxVm,
+			Cpu:     gen.SandboxCpuSpec{Vcpus: &vcpus, MemoryMb: &memMB, Exclusive: &excl},
+			DiskMb:  20480,
+			Network: netMode,
+		},
+	}
+}
+
+type mockGateway struct {
+	mu               sync.Mutex
+	requests         []recordedReq
+	retryOnce        int
+	execPolls        int
+	waitPolls        int
+	sandboxNetwork   gen.SandboxNetworkMode
+	sandboxHosts     []string
+	downloadPayload  []byte
+	corruptDownload  bool
+	truncateDownload bool
+	badUploadReceipt bool
+}
+
+type recordedReq struct {
+	method  string
+	path    string
+	headers http.Header
+	body    []byte
+}
+
+func newMockGateway(t *testing.T) (*httptest.Server, *mockGateway) {
+	t.Helper()
+	gw := &mockGateway{
+		sandboxNetwork:  gen.None,
+		downloadPayload: bytes.Repeat([]byte("hello rsibox go stream!\n"), 64),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gw.mu.Lock()
+		gw.requests = append(gw.requests, recordedReq{
+			method:  r.Method,
+			path:    r.URL.Path,
+			headers: r.Header.Clone(),
+			body:    body,
+		})
+		if gw.retryOnce > 0 {
+			gw.retryOnce--
+			gw.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Request-Id", "req_go_retry")
+			w.Header().Set("X-BB-Error-Code", "service_busy")
+			w.Header().Set("Retry-After", "0.01")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": "service_busy", "detail": "Busy"},
+			})
+			return
+		}
+		gw.mu.Unlock()
+
+		writeJSON := func(status int, v any) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Request-Id", "req_go_01")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/healthz":
+			writeJSON(200, map[string]any{"ok": true, "sandbox_features": []string{"ingress"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes":
+			writeJSON(200, sampleSandbox("sb_created", "queued", gen.None, nil))
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/by-create-key":
+			writeJSON(200, sampleSandbox("sb_recovered", "running", gen.Gateway, nil))
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes":
+			writeJSON(200, map[string]any{"items": []any{sampleSandbox("sb_1", "running", gen.Gateway, nil)}, "next_cursor": nil})
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/sb_1":
+			gw.mu.Lock()
+			netMode, hosts := gw.sandboxNetwork, append([]string(nil), gw.sandboxHosts...)
+			gw.mu.Unlock()
+			writeJSON(200, sampleSandbox("sb_1", "running", netMode, hosts))
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/sb_boot":
+			writeJSON(200, sampleSandbox("sb_boot", "queued", gen.None, nil))
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/sb_boot/wait":
+			gw.mu.Lock()
+			gw.waitPolls++
+			polls := gw.waitPolls
+			gw.mu.Unlock()
+			state := "starting"
+			if polls >= 2 {
+				state = "running"
+			}
+			writeJSON(200, sampleSandbox("sb_boot", state, gen.None, nil))
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/sb_1/gpu":
+			writeJSON(200, map[string]any{"observed_ms": 1700000005000, "devices": []any{map[string]any{"model": "rtx5080", "utilization_ratio": 0.5}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/sb_1/events":
+			writeJSON(200, map[string]any{"items": []any{map[string]any{"seq": 1, "ts_ms": 1, "state": "running", "reason_code": nil, "reason": nil}}, "truncated": false})
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_1/network":
+			var req gen.SandboxNetworkRequest
+			_ = json.Unmarshal(body, &req)
+			var hosts []string
+			if req.AllowedHosts != nil {
+				hosts = *req.AllowedHosts
+			}
+			gw.mu.Lock()
+			gw.sandboxNetwork = req.Network
+			gw.sandboxHosts = append([]string(nil), hosts...)
+			gw.mu.Unlock()
+			writeJSON(200, map[string]any{"sandbox_id": "sb_1", "network": req.Network, "allowed_hosts": hosts})
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_1/stop":
+			writeJSON(200, map[string]any{"sandbox_id": "sb_1", "state": "terminating"})
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_1/exec":
+			writeJSON(200, map[string]any{"exec_id": "exec_1", "run_id": "run_1"})
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/execs/exec_1":
+			writeJSON(200, map[string]any{"exec_id": "exec_1", "run_id": "run_1", "sandbox_id": "sb_1", "state": "succeeded", "exit_code": 0, "oom_killed": false})
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/execs/exec_1/output":
+			gw.mu.Lock()
+			gw.execPolls++
+			polls := gw.execPolls
+			gw.mu.Unlock()
+			if polls == 1 {
+				writeJSON(200, map[string]any{
+					"exec":            map[string]any{"exec_id": "exec_1", "run_id": "run_1", "sandbox_id": "sb_1", "state": "running", "exit_code": nil, "oom_killed": nil},
+					"stdout":          map[string]any{"segments": []any{map[string]any{"id": 1, "ts_ms": 1, "timestamp": "2026-01-01T00:00:00Z", "data": "hello "}}, "next_since": 1},
+					"stderr":          map[string]any{"segments": []any{}, "next_since": 0},
+					"output_complete": false,
+				})
+			} else {
+				writeJSON(200, map[string]any{
+					"exec":            map[string]any{"exec_id": "exec_1", "run_id": "run_1", "sandbox_id": "sb_1", "state": "succeeded", "exit_code": 0, "oom_killed": false},
+					"stdout":          map[string]any{"segments": []any{map[string]any{"id": 2, "ts_ms": 2, "timestamp": "2026-01-01T00:00:01Z", "data": "world\n"}}, "next_since": 2},
+					"stderr":          map[string]any{"segments": []any{map[string]any{"id": 1, "ts_ms": 2, "timestamp": "2026-01-01T00:00:01Z", "data": "warn\n"}}, "next_since": 1},
+					"output_complete": true,
+				})
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_1/files":
+			_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil {
+				writeJSON(400, map[string]any{"error": map[string]any{"code": "invalid_request", "detail": "bad content type"}})
+				return
+			}
+			mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+			part, err := mr.NextPart()
+			if err != nil {
+				writeJSON(400, map[string]any{"error": map[string]any{"code": "invalid_request", "detail": "missing part"}})
+				return
+			}
+			data, _ := io.ReadAll(part)
+			sum := sha256.Sum256(data)
+			sumHex := hex.EncodeToString(sum[:])
+			gw.mu.Lock()
+			if gw.badUploadReceipt {
+				sumHex = strings.Repeat("0", 64)
+			}
+			gw.mu.Unlock()
+			writeJSON(200, map[string]any{"size": len(data), "sha256": sumHex})
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/sb_1/files":
+			gw.mu.Lock()
+			payload := gw.downloadPayload
+			corrupt := gw.corruptDownload
+			trunc := gw.truncateDownload
+			gw.mu.Unlock()
+
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			h1 := textproto.MIMEHeader{}
+			h1.Set("Content-Type", "application/octet-stream")
+			p1, _ := mw.CreatePart(h1)
+			_, _ = p1.Write(payload)
+			h2 := textproto.MIMEHeader{}
+			h2.Set("Content-Type", "application/json")
+			p2, _ := mw.CreatePart(h2)
+			sum := sha256.Sum256(payload)
+			sumHex := hex.EncodeToString(sum[:])
+			if corrupt {
+				sumHex = strings.Repeat("0", 64)
+			}
+			_ = json.NewEncoder(p2).Encode(map[string]any{"size": len(payload), "sha256": sumHex})
+			_ = mw.Close()
+
+			wire := buf.Bytes()
+			if trunc {
+				wire = wire[:len(wire)/2]
+			}
+			w.Header().Set("Content-Type", `multipart/mixed; boundary="`+mw.Boundary()+`"`)
+			w.WriteHeader(200)
+			_, _ = w.Write(wire)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/me":
+			writeJSON(200, map[string]any{
+				"user":         map[string]any{"id": "usr_1", "email": "dev@example.com", "name": "Dev"},
+				"organization": map[string]any{"id": "org_1", "name": "Acme", "slug": "acme", "role": "owner"},
+				"project_id":   nil,
+				"via":          "api_key",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+			writeJSON(200, map[string]any{"items": []any{map[string]any{"id": "prj_1", "slug": "default", "name": "Default", "created_at": 1, "active_sandboxes": 1, "api_keys": 1, "spent_30d_micro": 0}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects/default/offers":
+			writeJSON(200, map[string]any{
+				"project": "default",
+				"gpus":    map[string]any{"models": []string{"rtx5080"}, "classes": []string{"cuda"}, "offered": []string{"rtx5080"}, "per_gpu_limits": []any{}},
+				"limits":  map[string]any{"max_sandboxes": 10, "max_accelerators": 4, "max_vcpus": 64, "max_memory_mb": 262144, "max_life_seconds": 86400},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/prices":
+			writeJSON(200, map[string]any{"currency": "USD", "credits_per_usd": 1, "items": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/hardware":
+			writeJSON(200, map[string]any{"items": []any{sampleSandbox("sb_1", "running", gen.Gateway, nil).Hardware}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/credits":
+			writeJSON(200, map[string]any{"next_expiry": nil, "balance_micro": 5000000, "balance": 5.0, "granted_micro": 5000000, "spent_last_24h_micro": 0, "ledger": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/nodes/enroll-ticket":
+			writeJSON(201, map[string]any{
+				"node_id": "node_1", "name": "worker-a", "organization": "acme", "project": "default",
+				"zone": "external", "endpoint": "https://rsibox.ai", "enroll_ticket": "tkt_example_1", "expires_at_ms": 1700003600000,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/nodes":
+			writeJSON(200, map[string]any{"items": []any{}})
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/nodes/worker-a/projects":
+			var req gen.SetNodeProjectsRequest
+			_ = json.Unmarshal(body, &req)
+			writeJSON(200, map[string]any{"node_id": "node_1", "projects": req.Projects})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/nodes/worker-a":
+			writeJSON(200, map[string]any{"node_id": "node_1", "name": "worker-a", "status": "unenrolled"})
+		case r.URL.Path == "/compute/v1/sandboxes/err_ratio":
+			w.Header().Set("X-BB-Error-Code", "gpu_resource_ratio_exceeded")
+			writeJSON(400, map[string]any{
+				"error": map[string]any{
+					"code":   "gpu_resource_ratio_exceeded",
+					"detail": "Too many vCPUs",
+					"details": map[string]any{
+						"gpu_count": 1,
+						"requested": map[string]any{"vcpus": 64, "memory_mb": 4096, "disk_mb": 20480},
+						"limits":    []any{map[string]any{"vcpus": 16, "memory_mb": 65536, "disk_mb": 204800, "exceeded": []string{"vcpus"}}},
+					},
+				},
+			})
+		case r.URL.Path == "/compute/v1/sandboxes/err_503":
+			w.Header().Set("X-BB-Error-Code", "compute_unavailable")
+			writeJSON(503, map[string]any{"error": map[string]any{"code": "compute_unavailable", "detail": "Disabled"}})
+		case r.URL.Path == "/v1/projects/bad/offers":
+			writeJSON(400, map[string]any{"error": "invalid_request", "message": "bad slug", "field": "slug"})
+		default:
+			writeJSON(404, map[string]any{"error": map[string]any{"code": "not_found", "detail": "No such resource"}})
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, gw
+}
+
+func TestAll25Operations(t *testing.T) {
+	srv, gw := newMockGateway(t)
+	c, err := rsibox.NewClient(
+		rsibox.WithBaseURL(srv.URL),
+		rsibox.WithAPIKey("rsi_test_go_token_123456"),
+		rsibox.WithProject("default"),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx := context.Background()
+
+	// Compute (15)
+	if h, err := c.ComputeHealth(ctx); err != nil || !h.Ok {
+		t.Fatalf("ComputeHealth: %+v, %v", h, err)
+	}
+	if created, err := c.CreateSandbox(ctx, gen.CreateSandboxRequest{Name: rsibox.Ptr("demo"), Spec: &gen.SandboxSpecRequest{Network: rsibox.Ptr(gen.None)}}); err != nil || created.Id != "sb_created" {
+		t.Fatalf("CreateSandbox: %+v, %v", created, err)
+	}
+	if rec, err := c.GetSandboxByCreateKey(ctx, "k1"); err != nil || rec.Id != "sb_recovered" {
+		t.Fatalf("GetSandboxByCreateKey: %+v, %v", rec, err)
+	}
+	if list, err := c.ListSandboxes(ctx, &rsibox.ListSandboxesOptions{Limit: 10, States: []string{"running"}, Runtime: gen.SandboxVm}); err != nil || len(list.Items) != 1 {
+		t.Fatalf("ListSandboxes: %+v, %v", list, err)
+	}
+	if box, err := c.GetSandbox(ctx, "sb_1"); err != nil || box.Region == nil || *box.Region != "us-west-1" {
+		t.Fatalf("GetSandbox: %+v, %v", box, err)
+	}
+	if waited, err := c.WaitSandbox(ctx, "sb_boot", "queued", 5); err != nil || waited.State != "starting" {
+		t.Fatalf("WaitSandbox: %+v, %v", waited, err)
+	}
+	if gpu, err := c.GetSandboxGPUStatus(ctx, "sb_1"); err != nil || len(gpu.Devices) != 1 {
+		t.Fatalf("GetSandboxGPUStatus: %+v, %v", gpu, err)
+	}
+	if evs, err := c.GetSandboxEvents(ctx, "sb_1", 0, 0); err != nil || len(evs.Items) != 1 {
+		t.Fatalf("GetSandboxEvents: %+v, %v", evs, err)
+	}
+	if netRes, err := c.SetSandboxNetwork(ctx, "sb_1", gen.SandboxNetworkRequest{Network: gen.Gateway, AllowedHosts: rsibox.Ptr([]string{"example.com"})}, 5); err != nil || netRes.Network != gen.Gateway {
+		t.Fatalf("SetSandboxNetwork: %+v, %v", netRes, err)
+	}
+	if stop, err := c.StopSandbox(ctx, "sb_1"); err != nil || stop.State != "terminating" {
+		t.Fatalf("StopSandbox: %+v, %v", stop, err)
+	}
+	if ex, err := c.ExecSandbox(ctx, "sb_1", gen.ExecSandboxRequest{Cmd: []string{"echo", "hi"}}); err != nil || ex.ExecId != "exec_1" {
+		t.Fatalf("ExecSandbox: %+v, %v", ex, err)
+	}
+	if st, err := c.GetExec(ctx, "exec_1", 0); err != nil || st.ExitCode == nil || *st.ExitCode != 0 {
+		t.Fatalf("GetExec: %+v, %v", st, err)
+	}
+	if out, err := c.GetExecOutput(ctx, "exec_1", 0, 0, 0); err != nil || len(out.Stdout.Segments) != 1 {
+		t.Fatalf("GetExecOutput: %+v, %v", out, err)
+	}
+	payload := []byte("upload payload")
+	if putRes, err := c.UploadFile(ctx, "sb_1", "tmp/a.txt", bytes.NewReader(payload), rsibox.WithFileMode(0o644)); err != nil || putRes.Size != int64(len(payload)) {
+		t.Fatalf("UploadFile: %+v, %v", putRes, err)
+	}
+	var dl bytes.Buffer
+	if dlRes, err := c.DownloadFile(ctx, "sb_1", "tmp/a.txt", &dl); err != nil || !bytes.Equal(dl.Bytes(), gw.downloadPayload) || dlRes.Size != int64(len(gw.downloadPayload)) {
+		t.Fatalf("DownloadFile: %+v, %v", dlRes, err)
+	}
+
+	// Discovery (6)
+	if me, err := c.GetMe(ctx); err != nil || me.Organization.Slug != "acme" {
+		t.Fatalf("GetMe: %+v, %v", me, err)
+	}
+	if projs, err := c.ListProjects(ctx); err != nil || len(projs.Items) != 1 {
+		t.Fatalf("ListProjects: %+v, %v", projs, err)
+	}
+	if offers, err := c.GetProjectOffers(ctx, "default"); err != nil || offers.Project != "default" {
+		t.Fatalf("GetProjectOffers: %+v, %v", offers, err)
+	}
+	if prices, err := c.ListPrices(ctx, "default"); err != nil || prices.Currency != "USD" {
+		t.Fatalf("ListPrices: %+v, %v", prices, err)
+	}
+	if hw, err := c.ListHardware(ctx, "default"); err != nil || len(hw.Items) != 1 {
+		t.Fatalf("ListHardware: %+v, %v", hw, err)
+	}
+	if credits, err := c.GetCredits(ctx); err != nil || credits.Balance == nil || *credits.Balance != 5.0 {
+		t.Fatalf("GetCredits: %+v, %v", credits, err)
+	}
+
+	// BYO Nodes (4)
+	if tkt, err := c.CreateNodeEnrollTicket(ctx, gen.CreateNodeEnrollTicketRequest{Name: "worker-a"}); err != nil || tkt.NodeId != "node_1" {
+		t.Fatalf("CreateNodeEnrollTicket: %+v, %v", tkt, err)
+	}
+	if nodes, err := c.ListEnrolledNodes(ctx, &rsibox.ListEnrolledNodesOptions{Org: "acme"}); err != nil || len(nodes.Items) != 0 {
+		t.Fatalf("ListEnrolledNodes: %+v, %v", nodes, err)
+	}
+	if updated, err := c.SetNodeProjects(ctx, "worker-a", []string{"default"}, "acme"); err != nil || len(updated.Projects) != 1 {
+		t.Fatalf("SetNodeProjects: %+v, %v", updated, err)
+	}
+	if unenrolled, err := c.UnenrollNode(ctx, "worker-a", "acme"); err != nil || unenrolled.Status != "unenrolled" {
+		t.Fatalf("UnenrollNode: %+v, %v", unenrolled, err)
+	}
+}
+
+func TestSessionAndProjectDiscovery(t *testing.T) {
+	srv, gw := newMockGateway(t)
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+	t.Setenv("RSIBOX_API_URL", srv.URL)
+	t.Setenv("RSIBOX_API_KEY", "")
+	t.Setenv("RSIBOX_PROJECT", "")
+
+	dir := filepath.Join(tmp, "rsibox")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessSum := sha256.Sum256([]byte(srv.URL))
+	sessPath := filepath.Join(dir, "session-"+hex.EncodeToString(sessSum[:])+".json")
+	if err := os.WriteFile(sessPath, []byte(`{"access_token":"sess_go_tok","expires_at":9999999999,"account":"usr_1/org_1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	projSum := sha256.Sum256([]byte(srv.URL + "\x00account\x00usr_1/org_1"))
+	projPath := filepath.Join(dir, "project-"+hex.EncodeToString(projSum[:])+".json")
+	if err := os.WriteFile(projPath, []byte(`"team-go"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := rsibox.NewClient()
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if c.Project() != "team-go" {
+		t.Fatalf("Project() = %q, want team-go", c.Project())
+	}
+	if _, err := c.ComputeHealth(context.Background()); err != nil {
+		t.Fatalf("ComputeHealth: %v", err)
+	}
+	gw.mu.Lock()
+	last := gw.requests[len(gw.requests)-1]
+	gw.mu.Unlock()
+	if got := last.headers.Get("Authorization"); got != "Bearer sess_go_tok" {
+		t.Fatalf("Authorization = %q", got)
+	}
+	if got := last.headers.Get("X-Breadboard-Project"); got != "team-go" {
+		t.Fatalf("X-Breadboard-Project = %q", got)
+	}
+}
+
+func TestRetriesErrorsAndHelpers(t *testing.T) {
+	srv, gw := newMockGateway(t)
+	c, err := rsibox.NewClient(rsibox.WithBaseURL(srv.URL), rsibox.WithAPIKey("rsi_test_go_token_123456"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Retry on 503 with Retry-After, preserving Idempotency-Key
+	gw.mu.Lock()
+	gw.retryOnce = 1
+	gw.mu.Unlock()
+	created, err := c.CreateSandbox(ctx, gen.CreateSandboxRequest{}, rsibox.WithIdempotencyKey("go-idem-1"))
+	if err != nil || created.Id != "sb_created" {
+		t.Fatalf("CreateSandbox retry: %+v, %v", created, err)
+	}
+	gw.mu.Lock()
+	if len(gw.requests) != 2 || gw.requests[0].headers.Get("Idempotency-Key") != "go-idem-1" || gw.requests[1].headers.Get("Idempotency-Key") != "go-idem-1" {
+		t.Fatalf("expected 2 requests preserving Idempotency-Key, got %d", len(gw.requests))
+	}
+	beforeNoRetry := len(gw.requests)
+	gw.mu.Unlock()
+
+	// 503 WITHOUT Retry-After must NOT retry
+	_, err = c.GetSandbox(ctx, "err_503")
+	var apiErr *rsibox.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != 503 || apiErr.IsRetryable() {
+		t.Fatalf("expected non-retryable 503 APIError, got %v", err)
+	}
+	gw.mu.Lock()
+	if len(gw.requests) != beforeNoRetry+1 {
+		t.Fatalf("503 without Retry-After unexpectedly retried")
+	}
+	gw.mu.Unlock()
+
+	// Error envelope normalization (/compute with details & /v1 with field)
+	_, err = c.GetSandbox(ctx, "err_ratio")
+	if !errors.As(err, &apiErr) || apiErr.Code != "gpu_resource_ratio_exceeded" || apiErr.Details == nil || apiErr.Details.GpuCount != 1 {
+		t.Fatalf("expected ratio details APIError, got %+v", apiErr)
+	}
+	_, err = c.GetProjectOffers(ctx, "bad")
+	if !errors.As(err, &apiErr) || apiErr.Code != "invalid_request" || apiErr.Field != "slug" {
+		t.Fatalf("expected account field APIError, got %+v", apiErr)
+	}
+
+	// WaitUntilRunning + RunCommand + PackageSet
+	if box, err := c.WaitUntilRunning(ctx, "sb_boot"); err != nil || box.State != "running" {
+		t.Fatalf("WaitUntilRunning: %+v, %v", box, err)
+	}
+	var streamedOut bytes.Buffer
+	res, err := c.RunCommand(ctx, "sb_1", gen.ExecSandboxRequest{Cmd: []string{"echo", "hello"}}, rsibox.WithStdout(&streamedOut))
+	if err != nil || res.Stdout != "hello world\n" || res.Stderr != "warn\n" || streamedOut.String() != "hello world\n" {
+		t.Fatalf("RunCommand: %+v, %v", res, err)
+	}
+
+	gw.mu.Lock()
+	gw.execPolls = 0
+	gw.sandboxNetwork = gen.None
+	gw.sandboxHosts = nil
+	gw.mu.Unlock()
+	pkgRes, err := c.PackageSet(ctx, "sb_1", "accelerator")
+	if err != nil || pkgRes.ExitCode == nil || *pkgRes.ExitCode != 0 {
+		t.Fatalf("PackageSet: %+v, %v", pkgRes, err)
+	}
+	gw.mu.Lock()
+	restoredNet := gw.sandboxNetwork
+	gw.mu.Unlock()
+	if restoredNet != gen.None {
+		t.Fatalf("PackageSet did not restore network to none, got %q", restoredNet)
+	}
+
+	// Corrupt / truncated download receipt and bad upload receipt must fail
+	gw.mu.Lock()
+	gw.corruptDownload = true
+	gw.mu.Unlock()
+	if _, err := c.DownloadFile(ctx, "sb_1", "tmp/f.bin", io.Discard); err == nil {
+		t.Fatal("expected error for corrupt download receipt")
+	}
+	gw.mu.Lock()
+	gw.corruptDownload = false
+	gw.truncateDownload = true
+	gw.mu.Unlock()
+	if _, err := c.DownloadFile(ctx, "sb_1", "tmp/f.bin", io.Discard); err == nil {
+		t.Fatal("expected error for truncated download")
+	}
+	gw.mu.Lock()
+	gw.truncateDownload = false
+	gw.badUploadReceipt = true
+	gw.mu.Unlock()
+	if _, err := c.UploadFile(ctx, "sb_1", "tmp/f.bin", bytes.NewReader([]byte("abc"))); err == nil {
+		t.Fatal("expected error for mismatched upload receipt")
+	}
+}

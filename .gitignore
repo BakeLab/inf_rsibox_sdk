@@ -1,0 +1,12 @@
+# Build & test artifacts
+/go/bin/
+/python/build/
+/python/dist/
+/python/*.egg-info/
+/python/.pytest_cache/
+/python/.ruff_cache/
+**/__pycache__/
+*.pyc
+/typescript/node_modules/
+/typescript/dist/
+.DS_Store
