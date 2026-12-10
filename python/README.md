@@ -27,10 +27,9 @@ rsibox project offers        # Inspect available GPU models and limits
 rsibox box create --accelerator rtx5080:1 --cores 4 --memory 16GiB --disk 50GiB
 rsibox box ls
 rsibox box exec <BOX_ID> -- nvidia-smi
-rsibox jupyter               # Launch or attach to a headless Jupyter server over TLS ingress
 ```
 
-`rsi` is installed alongside `rsibox` as a short alias (`rsi --version`, `rsi box ls`, `rsi jupyter`).
+`rsi` is installed alongside `rsibox` as a short alias (`rsi --version`, `rsi box ls`).
 
 ## Python SDK Quickstart
 

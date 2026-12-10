@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -33,7 +32,6 @@ type mockGateway struct {
 	allowedHosts    []string
 	uploadedFiles   map[string][]byte
 	execCalls       int
-	jupyterToken    string
 	sandboxWaitDone bool
 }
 
@@ -42,7 +40,6 @@ func newMockGateway(t *testing.T) *mockGateway {
 	mg := &mockGateway{
 		sandboxNetwork: "gateway",
 		uploadedFiles:  make(map[string][]byte),
-		jupyterToken:   strings.Repeat("ab", 32), // 64 hex chars
 	}
 	mg.server = httptest.NewServer(http.HandlerFunc(mg.handle))
 	t.Cleanup(mg.server.Close)
@@ -230,18 +227,11 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 		mg.mu.Lock()
 		mg.execCalls++
 		mg.mu.Unlock()
-		execID := "exec_1"
-		if len(body.Cmd) >= 4 && body.Cmd[3] == "rsibox-jupyter" {
-			execID = "exec_jupyter"
-		}
-		writeResp(http.StatusAccepted, map[string]any{"exec_id": execID, "run_id": "run_1"})
+		writeResp(http.StatusAccepted, map[string]any{"exec_id": "exec_1", "run_id": "run_1"})
 
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/compute/v1/execs/") && strings.HasSuffix(r.URL.Path, "/output"):
 		execID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/compute/v1/execs/"), "/output")
 		stdoutData := "hello from sandbox\n"
-		if execID == "exec_jupyter" {
-			stdoutData = fmt.Sprintf("RSIBOX_JUPYTER_READY {\"token\":\"%s\",\"reused\":false}\n", mg.jupyterToken)
-		}
 		writeResp(http.StatusOK, map[string]any{
 			"exec": map[string]any{
 				"exec_id":    execID,
@@ -595,40 +585,6 @@ func TestBoxLifecycleAndFileTransfer(t *testing.T) {
 	}
 }
 
-func TestJupyterCreateAndAttachJSON(t *testing.T) {
-	mg := newMockGateway(t)
-	setupCLIEnv(t, mg.server.URL, testAPIKey)
-
-	// Create new box + bootstrap Jupyter
-	out, _, err := runCLI(t, "jupyter", "--json", "--no-browser", "--cores", "2", "--memory", "4GiB", "--disk", "50GiB")
-	if err != nil {
-		t.Fatalf("jupyter create failed: %v", err)
-	}
-	var createdOut jupyterOutput
-	if err := json.Unmarshal([]byte(out), &createdOut); err != nil {
-		t.Fatalf("parse jupyter JSON: %v (raw=%s)", err, out)
-	}
-	if createdOut.BoxID != "sb_new_1" || !createdOut.Created || createdOut.Port != 8888 ||
-		createdOut.Region != "sg" || createdOut.Workspace != "/root/workspace" ||
-		createdOut.Token != mg.jupyterToken ||
-		!strings.HasPrefix(createdOut.URL, "https://") || !strings.HasPrefix(createdOut.WSURL, "wss://") {
-		t.Fatalf("unexpected jupyter create output: %+v", createdOut)
-	}
-
-	// Attach to existing box
-	out, _, err = runCLI(t, "jupyter", "sb_123", "--json", "--no-browser")
-	if err != nil {
-		t.Fatalf("jupyter attach failed: %v", err)
-	}
-	var attachOut jupyterOutput
-	if err := json.Unmarshal([]byte(out), &attachOut); err != nil {
-		t.Fatalf("parse jupyter attach JSON: %v", err)
-	}
-	if attachOut.BoxID != "sb_123" || attachOut.Created || attachOut.Token != mg.jupyterToken {
-		t.Fatalf("unexpected jupyter attach output: %+v", attachOut)
-	}
-}
-
 func TestEnrollAndNodesList(t *testing.T) {
 	mg := newMockGateway(t)
 	setupCLIEnv(t, mg.server.URL, testAPIKey)
@@ -655,11 +611,11 @@ func TestBoxDirectFileTransfer(t *testing.T) {
 	const getToken = "cli_direct_get_ticket_02"
 
 	var (
-		mu             sync.Mutex
-		stored         []byte
-		nodePutCalls   int
-		nodeGetCalls   int
-		gwLegacyCalls  int
+		mu            sync.Mutex
+		stored        []byte
+		nodePutCalls  int
+		nodeGetCalls  int
+		gwLegacyCalls int
 	)
 
 	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

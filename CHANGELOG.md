@@ -8,7 +8,6 @@ All notable user-facing changes to the RSIBox SDK and CLI are documented here.
 - **Python 3.11–3.14 support**: Lowered `requires-python` from `>=3.14` to `>=3.11` with a zero-dependency pure-HTTP Python SDK (`rsibox[harbor]` available as an optional extra).
 - **Direct file transfers**: `upload` and `download` now support direct high-throughput file transfers with automatic fallback.
 - **Multi-region sandboxes**: Added `region` selection and metadata when creating and inspecting sandboxes.
-- **Built-in Jupyter workflow**: Added `rsibox jupyter` (including `--json` output) to start and connect to authenticated Jupyter servers inside cloud sandboxes.
 - **Prebuilt cross-platform CLI wheels**: `pip install rsibox` bundles native `rsibox` and `rsi` binaries for Linux (`x86_64`, `aarch64`), macOS (`universal2`), and Windows (`amd64`).
 
 ### Fixed

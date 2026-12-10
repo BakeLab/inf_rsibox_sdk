@@ -85,7 +85,6 @@ func newRootCmd() *cobra.Command {
 		boxCommand(a),
 		enrollCommand(a),
 		nodesCommand(a),
-		jupyterCommand(a),
 	)
 	return root
 }
