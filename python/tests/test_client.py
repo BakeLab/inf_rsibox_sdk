@@ -660,3 +660,218 @@ def test_file_integrity_failures_rejected(gateway: MockGateway) -> None:
 
 def test_exec_wait_timeout_export() -> None:
     assert issubclass(ExecWaitTimeout, TimeoutError)
+
+
+class MockDirectNode:
+    """Separate mock node server verifying direct-to-node PUT/GET without control-plane bytes."""
+
+    def __init__(self, put_token: str, get_token: str, forbidden_api_key: str) -> None:
+        self.put_token = put_token
+        self.get_token = get_token
+        self.forbidden_api_key = forbidden_api_key
+        self.requests: list[dict[str, Any]] = []
+        self.stored: bytes = b""
+        self.corrupt_get_receipt = False
+        self.leaked_secret = False
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self) -> str:
+        host, port = self._server.server_address
+        return f"http://{host}:{port}/v1/direct-file"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2)
+
+    def _make_handler(self) -> type[BaseHTTPRequestHandler]:
+        node = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def _read_body(self) -> bytes:
+                if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+                    out = bytearray()
+                    while True:
+                        line = self.rfile.readline().strip()
+                        size = int(line, 16)
+                        if size == 0:
+                            self.rfile.readline()
+                            break
+                        out.extend(self.rfile.read(size))
+                        self.rfile.readline()
+                    return bytes(out)
+                length = int(self.headers.get("Content-Length", "0"))
+                return self.rfile.read(length) if length > 0 else b""
+
+            def _record(self, method: str, body: bytes) -> dict[str, str]:
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                if node.forbidden_api_key in hdrs.get("authorization", "") or "x-breadboard-project" in hdrs:
+                    node.leaked_secret = True
+                node.requests.append({"method": method, "path": self.path, "headers": hdrs, "body": body})
+                return hdrs
+
+            def do_PUT(self) -> None:
+                body = self._read_body()
+                hdrs = self._record("PUT", body)
+                if hdrs.get("authorization") != f"Bearer {node.put_token}":
+                    self.send_response(401)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                node.stored = body
+                raw = json.dumps(
+                    {"size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                hdrs = self._record("GET", b"")
+                if hdrs.get("authorization") != f"Bearer {node.get_token}":
+                    self.send_response(401)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                boundary = "pydirectboundary"
+                receipt = (
+                    {"size": len(node.stored), "sha256": "0" * 64}
+                    if node.corrupt_get_receipt
+                    else None
+                )
+                wire = _multipart_mixed_bytes(boundary, node.stored, receipt)
+                self.send_response(200)
+                self.send_header("Content-Type", f'multipart/mixed; boundary="{boundary}"')
+                self.send_header("Content-Length", str(len(wire)))
+                self.end_headers()
+                self.wfile.write(wire)
+
+        return Handler
+
+
+def test_direct_file_transfer_and_fallbacks(gateway: MockGateway) -> None:
+    api_key = "rsi_test_python_secret_999"
+    put_token = "py_direct_put_ticket_01"
+    get_token = "py_direct_get_ticket_02"
+    node = MockDirectNode(put_token, get_token, api_key)
+
+    direct_mode = {"state": "available"}
+    legacy_calls = {"count": 0}
+
+    class DirectAwareGateway(MockGateway):
+        def _make_handler(self) -> type[BaseHTTPRequestHandler]:
+            base_handler = super()._make_handler()
+            outer = self
+
+            class Handler(base_handler):  # type: ignore[valid-type, misc]
+                def _handle(self, method: str) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    if method == "POST" and parsed.path == "/compute/v1/sandboxes/sb_1/files/direct-transfer":
+                        raw = self._read_body()
+                        req = json.loads(raw.decode("utf-8"))
+                        outer.requests.append(
+                            {
+                                "method": method,
+                                "path": parsed.path,
+                                "query": {},
+                                "headers": {k.lower(): v for k, v in self.headers.items()},
+                                "body": raw,
+                            }
+                        )
+                        state = direct_mode["state"]
+                        if state == "404":
+                            self._send_json(404, {"error": {"code": "not_found", "detail": "unsupported"}})
+                            return
+                        if state == "409":
+                            self._send_json(409, {"error": {"code": "sandbox_not_live", "detail": "not running"}})
+                            return
+                        if state == "unavailable":
+                            self._send_json(200, {"available": False, "reason": "node_no_direct_file"})
+                            return
+                        is_get = req["op"] == "get"
+                        self._send_json(
+                            200,
+                            {
+                                "available": True,
+                                "url": node.url,
+                                "method": "GET" if is_get else "PUT",
+                                "token": get_token if is_get else put_token,
+                                "max_bytes": 1073741824,
+                            },
+                        )
+                        return
+                    if parsed.path == "/compute/v1/sandboxes/sb_1/files":
+                        legacy_calls["count"] += 1
+                    super()._handle(method)
+
+            return Handler
+
+    gw = DirectAwareGateway()
+    try:
+        with RsiboxClient(base_url=gw.base_url, api_key=api_key, project="team-direct") as client:
+            # 1. Direct PUT (put_file sends size + sha256) and GET -> 0 bytes hit gateway /files.
+            payload = b"direct python payload bytes\n" * 16
+            put_res = client.put_file("sb_1", "tmp/direct.bin", payload, mode=0o640)
+            assert put_res["size"] == len(payload)
+            assert put_res["sha256"] == hashlib.sha256(payload).hexdigest()
+            assert legacy_calls["count"] == 0
+            assert not node.leaked_secret
+            assert node.requests[0]["method"] == "PUT"
+            assert node.requests[0]["headers"]["authorization"] == f"Bearer {put_token}"
+            assert node.requests[0]["headers"]["content-type"] == "application/octet-stream"
+            assert node.requests[0]["headers"]["x-bb-file-size"] == str(len(payload))
+            assert node.requests[0]["headers"]["x-bb-file-sha256"] == hashlib.sha256(payload).hexdigest()
+            assert "x-breadboard-project" not in node.requests[0]["headers"]
+
+            # 2. Direct PUT chunked stream (unknown size).
+            stream_payload = b"chunked direct upload from BinaryIO"
+            stream_res = client.upload_file("sb_1", "tmp/direct.bin", io.BytesIO(stream_payload))
+            assert stream_res["size"] == len(stream_payload)
+            assert legacy_calls["count"] == 0
+
+            # 3. Direct GET verifies multipart/mixed + SHA-256 receipt.
+            got = client.get_file("sb_1", "tmp/direct.bin")
+            assert got == stream_payload
+            assert legacy_calls["count"] == 0
+            assert not node.leaked_secret
+            assert node.requests[-1]["method"] == "GET"
+            assert node.requests[-1]["headers"]["authorization"] == f"Bearer {get_token}"
+            assert "x-breadboard-project" not in node.requests[-1]["headers"]
+
+            # 4. Corrupted receipt from direct node must fail.
+            node.corrupt_get_receipt = True
+            with pytest.raises(ValueError, match="SHA-256"):
+                client.get_file("sb_1", "tmp/direct.bin")
+            node.corrupt_get_receipt = False
+
+            # 5. Fallback when available=False.
+            direct_mode["state"] = "unavailable"
+            assert client.put_file("sb_1", "tmp/fb.bin", b"fallback-1")["size"] == 10
+            assert client.get_file("sb_1", "tmp/fb.bin") == gw.download_payload
+            assert legacy_calls["count"] == 2
+
+            # 6. Fallback when endpoint returns 404.
+            direct_mode["state"] = "404"
+            assert client.put_file("sb_1", "tmp/fb2.bin", b"fallback-2")["size"] == 10
+            assert client.get_file("sb_1", "tmp/fb2.bin") == gw.download_payload
+            assert legacy_calls["count"] == 4
+
+            # 7. Non-fallback error (409) must propagate without calling legacy /files.
+            direct_mode["state"] = "409"
+            with pytest.raises(RsiboxAPIError) as exc_info:
+                client.get_file("sb_1", "tmp/err.bin")
+            assert exc_info.value.status == 409
+            assert legacy_calls["count"] == 4
+    finally:
+        gw.close()
+        node.close()

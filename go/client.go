@@ -179,6 +179,17 @@ func (c *Client) streamHTTPClient() *http.Client {
 	return &clone
 }
 
+func rejectAllRedirects(_ *http.Request, _ []*http.Request) error {
+	return errors.New("refusing redirect on direct file transfer")
+}
+
+func (c *Client) directStreamHTTPClient() *http.Client {
+	clone := *c.http
+	clone.Timeout = 0
+	clone.CheckRedirect = rejectAllRedirects
+	return &clone
+}
+
 func (c *Client) doJSON(
 	ctx context.Context,
 	method, path string,
@@ -254,7 +265,7 @@ func (c *Client) doJSON(
 	}
 }
 
-// ── Compute (/compute/*) — 15 operations ────────────────────────────────────
+// ── Compute (/compute/*) — 16 operations ────────────────────────────────────
 
 // ComputeHealth calls GET /compute/healthz.
 func (c *Client) ComputeHealth(ctx context.Context) (gen.ComputeHealthResponse, error) {
@@ -429,6 +440,14 @@ func (c *Client) GetExecOutput(ctx context.Context, execID string, stdoutSince, 
 	path := "/compute/v1/execs/" + url.PathEscape(execID) + "/output"
 	minTimeout := time.Duration(waitS*float64(time.Second)) + 15*time.Second
 	err := c.doJSON(ctx, http.MethodGet, path, q, nil, &out, true, "", minTimeout)
+	return out, err
+}
+
+// CreateSandboxDirectFileTransfer calls POST /compute/v1/sandboxes/{sandbox_id}/files/direct-transfer.
+func (c *Client) CreateSandboxDirectFileTransfer(ctx context.Context, sandboxID string, req gen.DirectFileTransferRequest) (gen.DirectFileTransferResponse, error) {
+	var out gen.DirectFileTransferResponse
+	path := "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/files/direct-transfer"
+	err := c.doJSON(ctx, http.MethodPost, path, nil, req, &out, true, "", 0)
 	return out, err
 }
 

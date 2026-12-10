@@ -328,7 +328,155 @@ func hostsSatisfied(allowed, required []string) bool {
 	return true
 }
 
-// ── File Transfers (POST/GET /compute/v1/sandboxes/{sandbox_id}/files) ──────
+// ── File Transfers (direct-first with fallback to /files) ───────────────────
+
+func validateDirectTransferURL(rawURL, baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return true
+	case "http":
+		return strings.HasPrefix(baseURL, "http://") && isLoopbackHost(u.Hostname())
+	default:
+		return false
+	}
+}
+
+func (c *Client) tryDirectFileTransfer(ctx context.Context, sandboxID string, req gen.DirectFileTransferRequest) (directURL, token string, ok bool, err error) {
+	ticket, err := c.CreateSandboxDirectFileTransfer(ctx, sandboxID, req)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && (apiErr.Status == http.StatusNotFound ||
+			apiErr.Status == http.StatusMethodNotAllowed ||
+			apiErr.Status == http.StatusNotImplemented) {
+			return "", "", false, nil
+		}
+		return "", "", false, err
+	}
+	if !ticket.Available || ticket.Url == nil || ticket.Token == nil {
+		return "", "", false, nil
+	}
+	if !tokenValid(*ticket.Token) {
+		return "", "", false, nil
+	}
+	if ticket.Method != nil && !strings.EqualFold(string(*ticket.Method), string(req.Op)) {
+		return "", "", false, nil
+	}
+	trimmedURL := strings.TrimSpace(*ticket.Url)
+	if !validateDirectTransferURL(trimmedURL, c.baseURL) {
+		return "", "", false, nil
+	}
+	return trimmedURL, *ticket.Token, true, nil
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func inferReaderSize(r io.Reader) (int64, bool) {
+	if sized, ok := r.(interface{ Len() int }); ok {
+		if n := sized.Len(); n >= 0 {
+			return int64(n), true
+		}
+	}
+	if rs, ok := r.(io.ReadSeeker); ok {
+		cur, err := rs.Seek(0, io.SeekCurrent)
+		if err == nil {
+			end, err := rs.Seek(0, io.SeekEnd)
+			if err == nil {
+				if _, backErr := rs.Seek(cur, io.SeekStart); backErr == nil && end >= cur {
+					return end - cur, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func (c *Client) uploadFileDirect(ctx context.Context, directURL, token string, src io.Reader, uo uploadOptions) (gen.FilePutResponse, error) {
+	hasher := sha256.New()
+	counter := &countingReader{r: io.TeeReader(src, hasher)}
+
+	var expectedSize int64
+	hasSize := false
+	if uo.size != nil {
+		expectedSize = *uo.size
+		hasSize = true
+	} else if n, ok := inferReaderSize(src); ok {
+		expectedSize = n
+		hasSize = true
+	}
+
+	var body io.Reader = counter
+	if hasSize && expectedSize == 0 && uo.size == nil {
+		body = http.NoBody
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, directURL, body)
+	if err != nil {
+		return gen.FilePutResponse{}, err
+	}
+	if hasSize && expectedSize > 0 {
+		req.ContentLength = expectedSize
+	} else if body == http.NoBody {
+		req.ContentLength = 0
+	}
+	// Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "rsibox-go/1.4.0")
+	req.Header.Set("Content-Type", "application/octet-stream")
+	if hasSize {
+		req.Header.Set("X-BB-File-Size", strconv.FormatInt(expectedSize, 10))
+	}
+	if uo.sha256 != "" {
+		req.Header.Set("X-BB-File-SHA256", strings.ToLower(uo.sha256))
+	}
+
+	res, err := c.directStreamHTTPClient().Do(req)
+	if err != nil {
+		return gen.FilePutResponse{}, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return gen.FilePutResponse{}, parseAPIError(res, "")
+	}
+
+	var receipt gen.FilePutResponse
+	if err := json.NewDecoder(res.Body).Decode(&receipt); err != nil {
+		return gen.FilePutResponse{}, fmt.Errorf("invalid upload receipt: %w", err)
+	}
+	actualDigest := hex.EncodeToString(hasher.Sum(nil))
+	if receipt.Size != counter.n || !strings.EqualFold(receipt.Sha256, actualDigest) {
+		return gen.FilePutResponse{}, errors.New("upload receipt does not match source size and SHA-256; reconcile destination before retrying")
+	}
+	return receipt, nil
+}
+
+func decodeDownloadResponse(res *http.Response, dst io.Writer) (gen.FileDownloadReceipt, error) {
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return gen.FileDownloadReceipt{}, parseAPIError(res, "")
+	}
+	media, params, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	if err != nil {
+		return gen.FileDownloadReceipt{}, fmt.Errorf("invalid download content type: %w", err)
+	}
+	if media != "multipart/mixed" || params["boundary"] == "" {
+		return gen.FileDownloadReceipt{}, fmt.Errorf("unsupported download content type %q: multipart/mixed required", media)
+	}
+	return readMultipartDownload(res.Body, params["boundary"], dst)
+}
 
 func normalizeGuestPath(raw string) (string, error) {
 	if raw == "" || len(raw) > 4096 || strings.ContainsAny(raw, "\x00\r\n") ||
@@ -390,7 +538,8 @@ func WithFilename(name string) UploadOption {
 	return func(o *uploadOptions) { o.filename = name }
 }
 
-// UploadFile streams src as multipart/form-data to POST /compute/v1/sandboxes/{sandbox_id}/files
+// UploadFile uploads src to guestPath in sandboxID using direct-to-node transfer when
+// available, falling back transparently to POST /compute/v1/sandboxes/{sandbox_id}/files,
 // and verifies the returned size and SHA-256 receipt against the bytes actually transmitted.
 func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, src io.Reader, opts ...UploadOption) (gen.FilePutResponse, error) {
 	dest, err := normalizeGuestPath(guestPath)
@@ -405,6 +554,16 @@ func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, sr
 	}
 	if uo.mode != nil && (*uo.mode < 0 || *uo.mode > 0o777) {
 		return gen.FilePutResponse{}, errors.New("file mode must be between 0 and 0777")
+	}
+
+	if directURL, ticketToken, ok, err := c.tryDirectFileTransfer(ctx, sandboxID, gen.DirectFileTransferRequest{
+		Op:   gen.Put,
+		Path: dest,
+		Mode: uo.mode,
+	}); err != nil {
+		return gen.FilePutResponse{}, err
+	} else if ok {
+		return c.uploadFileDirect(ctx, directURL, ticketToken, src, uo)
 	}
 
 	filename := uo.filename
@@ -474,13 +633,37 @@ func (c *Client) UploadFile(ctx context.Context, sandboxID, guestPath string, sr
 	return receipt, nil
 }
 
-// DownloadFile streams GET /compute/v1/sandboxes/{sandbox_id}/files?path=...
-// into dst and strictly verifies the trailing multipart/mixed JSON {size, sha256} receipt.
+// DownloadFile streams guestPath from sandboxID into dst using direct-to-node transfer
+// when available, falling back transparently to GET /compute/v1/sandboxes/{sandbox_id}/files,
+// and strictly verifies the trailing multipart/mixed JSON {size, sha256} receipt.
 func (c *Client) DownloadFile(ctx context.Context, sandboxID, guestPath string, dst io.Writer) (gen.FileDownloadReceipt, error) {
 	source, err := normalizeGuestPath(guestPath)
 	if err != nil {
 		return gen.FileDownloadReceipt{}, err
 	}
+
+	if directURL, ticketToken, ok, err := c.tryDirectFileTransfer(ctx, sandboxID, gen.DirectFileTransferRequest{
+		Op:   gen.Get,
+		Path: source,
+	}); err != nil {
+		return gen.FileDownloadReceipt{}, err
+	} else if ok {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, directURL, nil)
+		if err != nil {
+			return gen.FileDownloadReceipt{}, err
+		}
+		// Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
+		req.Header.Set("Authorization", "Bearer "+ticketToken)
+		req.Header.Set("Accept", "multipart/mixed")
+		req.Header.Set("User-Agent", "rsibox-go/1.4.0")
+
+		res, err := c.directStreamHTTPClient().Do(req)
+		if err != nil {
+			return gen.FileDownloadReceipt{}, err
+		}
+		return decodeDownloadResponse(res, dst)
+	}
+
 	q := url.Values{"path": {source}}
 	target := c.baseURL + "/compute/v1/sandboxes/" + url.PathEscape(sandboxID) + "/files?" + q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -498,19 +681,7 @@ func (c *Client) DownloadFile(ctx context.Context, sandboxID, guestPath string, 
 	if err != nil {
 		return gen.FileDownloadReceipt{}, err
 	}
-	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return gen.FileDownloadReceipt{}, parseAPIError(res, "")
-	}
-
-	media, params, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
-	if err != nil {
-		return gen.FileDownloadReceipt{}, fmt.Errorf("invalid download content type: %w", err)
-	}
-	if media != "multipart/mixed" || params["boundary"] == "" {
-		return gen.FileDownloadReceipt{}, fmt.Errorf("unsupported download content type %q: multipart/mixed required", media)
-	}
-	return readMultipartDownload(res.Body, params["boundary"], dst)
+	return decodeDownloadResponse(res, dst)
 }
 
 type stickyErrReader struct {

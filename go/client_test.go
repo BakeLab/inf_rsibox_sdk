@@ -539,3 +539,290 @@ func TestRetriesErrorsAndHelpers(t *testing.T) {
 		t.Fatal("expected error for mismatched upload receipt")
 	}
 }
+
+func TestDirectFileTransferAndFallbacks(t *testing.T) {
+	const apiKey = "rsi_test_go_secret_key_999"
+	const project = "team-direct"
+	const putTicket = "direct_put_ticket_token_01"
+	const getTicket = "direct_get_ticket_token_02"
+
+	var (
+		nodeMu          sync.Mutex
+		nodeReqs        []recordedReq
+		nodeStored      = map[string][]byte{}
+		nodeCorruptGet  bool
+		gwMu            sync.Mutex
+		gwLegacyCalls   int
+		gwDirectMode    = "available" // "available" | "unavailable" | "404" | "409"
+		lastTicketReq   gen.DirectFileTransferRequest
+	)
+
+	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		nodeMu.Lock()
+		nodeReqs = append(nodeReqs, recordedReq{
+			method:  r.Method,
+			path:    r.URL.Path,
+			headers: r.Header.Clone(),
+			body:    body,
+		})
+		corrupt := nodeCorruptGet
+		nodeMu.Unlock()
+
+		// Security invariant: RSIBox API key and project header must NEVER reach the node.
+		if strings.Contains(r.Header.Get("Authorization"), apiKey) {
+			t.Errorf("RSIBox API key leaked to direct node: %q", r.Header.Get("Authorization"))
+		}
+		if r.Header.Get("X-Breadboard-Project") != "" {
+			t.Errorf("X-Breadboard-Project leaked to direct node: %q", r.Header.Get("X-Breadboard-Project"))
+		}
+
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/direct-file":
+			if got := r.Header.Get("Authorization"); got != "Bearer "+putTicket {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			sum := sha256.Sum256(body)
+			sumHex := hex.EncodeToString(sum[:])
+			nodeMu.Lock()
+			nodeStored["tmp/direct.bin"] = append([]byte(nil), body...)
+			nodeMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"size": len(body), "sha256": sumHex})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/direct-file":
+			if got := r.Header.Get("Authorization"); got != "Bearer "+getTicket {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			nodeMu.Lock()
+			payload := append([]byte(nil), nodeStored["tmp/direct.bin"]...)
+			nodeMu.Unlock()
+			sum := sha256.Sum256(payload)
+			sumHex := hex.EncodeToString(sum[:])
+			if corrupt {
+				sumHex = strings.Repeat("0", 64)
+			}
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			h1 := textproto.MIMEHeader{}
+			h1.Set("Content-Type", "application/octet-stream")
+			p1, _ := mw.CreatePart(h1)
+			_, _ = p1.Write(payload)
+			h2 := textproto.MIMEHeader{}
+			h2.Set("Content-Type", "application/json")
+			p2, _ := mw.CreatePart(h2)
+			_ = json.NewEncoder(p2).Encode(map[string]any{"size": len(payload), "sha256": sumHex})
+			_ = mw.Close()
+			w.Header().Set("Content-Type", `multipart/mixed; boundary="`+mw.Boundary()+`"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(buf.Bytes())
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(nodeSrv.Close)
+
+	gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		writeJSON := func(status int, v any) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_dir/files/direct-transfer":
+			var req gen.DirectFileTransferRequest
+			_ = json.Unmarshal(body, &req)
+			gwMu.Lock()
+			mode := gwDirectMode
+			lastTicketReq = req
+			gwMu.Unlock()
+
+			switch mode {
+			case "404":
+				writeJSON(http.StatusNotFound, map[string]any{"error": map[string]any{"code": "not_found", "detail": "unsupported"}})
+			case "409":
+				writeJSON(http.StatusConflict, map[string]any{"error": map[string]any{"code": "sandbox_not_live", "detail": "not running"}})
+			case "unavailable":
+				writeJSON(http.StatusOK, map[string]any{"available": false, "reason": "node_no_direct_file"})
+			default:
+				tok := putTicket
+				method := "PUT"
+				if req.Op == gen.Get {
+					tok = getTicket
+					method = "GET"
+				}
+				writeJSON(http.StatusOK, map[string]any{
+					"available": true,
+					"url":       nodeSrv.URL + "/v1/direct-file",
+					"method":    method,
+					"token":     tok,
+					"max_bytes": 1073741824,
+				})
+			}
+
+		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_dir/files":
+			gwMu.Lock()
+			gwLegacyCalls++
+			gwMu.Unlock()
+			_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil {
+				writeJSON(400, map[string]any{"error": map[string]any{"code": "invalid_request", "detail": "bad content type"}})
+				return
+			}
+			mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+			part, _ := mr.NextPart()
+			data, _ := io.ReadAll(part)
+			sum := sha256.Sum256(data)
+			writeJSON(200, map[string]any{"size": len(data), "sha256": hex.EncodeToString(sum[:])})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/sandboxes/sb_dir/files":
+			gwMu.Lock()
+			gwLegacyCalls++
+			gwMu.Unlock()
+			payload := []byte("legacy fallback payload")
+			sum := sha256.Sum256(payload)
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			h1 := textproto.MIMEHeader{}
+			h1.Set("Content-Type", "application/octet-stream")
+			p1, _ := mw.CreatePart(h1)
+			_, _ = p1.Write(payload)
+			h2 := textproto.MIMEHeader{}
+			h2.Set("Content-Type", "application/json")
+			p2, _ := mw.CreatePart(h2)
+			_ = json.NewEncoder(p2).Encode(map[string]any{"size": len(payload), "sha256": hex.EncodeToString(sum[:])})
+			_ = mw.Close()
+			w.Header().Set("Content-Type", `multipart/mixed; boundary="`+mw.Boundary()+`"`)
+			w.WriteHeader(200)
+			_, _ = w.Write(buf.Bytes())
+
+		default:
+			writeJSON(404, map[string]any{"error": map[string]any{"code": "not_found", "detail": "not found"}})
+		}
+	}))
+	t.Cleanup(gwSrv.Close)
+
+	c, err := rsibox.NewClient(
+		rsibox.WithBaseURL(gwSrv.URL),
+		rsibox.WithAPIKey(apiKey),
+		rsibox.WithProject(project),
+	)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. Direct PUT with explicit size & sha256 + Direct GET against separate node server.
+	payload := bytes.Repeat([]byte("direct-to-node binary stream!\n"), 32)
+	sum := sha256.Sum256(payload)
+	sumHex := hex.EncodeToString(sum[:])
+	putRes, err := c.UploadFile(ctx, "sb_dir", "tmp/direct.bin", bytes.NewReader(payload),
+		rsibox.WithFileMode(0o640),
+		rsibox.WithFileSize(int64(len(payload))),
+		rsibox.WithFileSHA256(sumHex),
+	)
+	if err != nil || putRes.Size != int64(len(payload)) || putRes.Sha256 != sumHex {
+		t.Fatalf("direct UploadFile: %+v, %v", putRes, err)
+	}
+	gwMu.Lock()
+	if gwLegacyCalls != 0 {
+		t.Fatalf("expected 0 legacy gateway calls on direct upload, got %d", gwLegacyCalls)
+	}
+	if lastTicketReq.Op != gen.Put || lastTicketReq.Path != "tmp/direct.bin" || lastTicketReq.Mode == nil || *lastTicketReq.Mode != 0o640 {
+		t.Fatalf("unexpected direct-transfer ticket request: %+v", lastTicketReq)
+	}
+	gwMu.Unlock()
+
+	nodeMu.Lock()
+	if len(nodeReqs) != 1 || nodeReqs[0].method != http.MethodPut ||
+		nodeReqs[0].headers.Get("Authorization") != "Bearer "+putTicket ||
+		nodeReqs[0].headers.Get("Content-Type") != "application/octet-stream" ||
+		nodeReqs[0].headers.Get("X-BB-File-Size") != "960" ||
+		nodeReqs[0].headers.Get("X-BB-File-SHA256") != sumHex ||
+		!bytes.Equal(nodeReqs[0].body, payload) {
+		t.Fatalf("unexpected direct PUT request to node: %+v", nodeReqs[0])
+	}
+	nodeMu.Unlock()
+
+	// 2. Direct PUT with unknown-size non-seekable io.Reader (chunked streaming).
+	unknownPayload := []byte("chunked unknown size direct upload")
+	unknownRes, err := c.UploadFile(ctx, "sb_dir", "tmp/direct.bin", io.NopCloser(bytes.NewReader(unknownPayload)))
+	if err != nil || unknownRes.Size != int64(len(unknownPayload)) {
+		t.Fatalf("direct unknown-size UploadFile: %+v, %v", unknownRes, err)
+	}
+
+	// 3. Direct GET verifies multipart/mixed + SHA-256 receipt with 0 gateway /files calls.
+	var dlBuf bytes.Buffer
+	dlRes, err := c.DownloadFile(ctx, "sb_dir", "tmp/direct.bin", &dlBuf)
+	if err != nil || dlRes.Size != int64(len(unknownPayload)) || !bytes.Equal(dlBuf.Bytes(), unknownPayload) {
+		t.Fatalf("direct DownloadFile: %+v, %v", dlRes, err)
+	}
+	gwMu.Lock()
+	if gwLegacyCalls != 0 {
+		t.Fatalf("expected 0 legacy gateway calls after direct PUT+GET, got %d", gwLegacyCalls)
+	}
+	gwMu.Unlock()
+
+	// 4. Corrupted receipt on direct GET must fail.
+	nodeMu.Lock()
+	nodeCorruptGet = true
+	nodeMu.Unlock()
+	if _, err := c.DownloadFile(ctx, "sb_dir", "tmp/direct.bin", io.Discard); err == nil {
+		t.Fatal("expected error for corrupted direct download receipt")
+	}
+	nodeMu.Lock()
+	nodeCorruptGet = false
+	nodeMu.Unlock()
+
+	// 5. Fallback when available == false.
+	gwMu.Lock()
+	gwDirectMode = "unavailable"
+	gwMu.Unlock()
+	fbPayload := []byte("fallback when unavailable")
+	if res, err := c.UploadFile(ctx, "sb_dir", "tmp/fb.bin", bytes.NewReader(fbPayload)); err != nil || res.Size != int64(len(fbPayload)) {
+		t.Fatalf("unavailable fallback UploadFile: %+v, %v", res, err)
+	}
+	var fbOut bytes.Buffer
+	if _, err := c.DownloadFile(ctx, "sb_dir", "tmp/fb.bin", &fbOut); err != nil || fbOut.String() != "legacy fallback payload" {
+		t.Fatalf("unavailable fallback DownloadFile: %q, %v", fbOut.String(), err)
+	}
+	gwMu.Lock()
+	if gwLegacyCalls != 2 {
+		t.Fatalf("expected 2 legacy calls after available=false fallback, got %d", gwLegacyCalls)
+	}
+	gwDirectMode = "404"
+	gwMu.Unlock()
+
+	// 6. Fallback when /files/direct-transfer returns 404.
+	if res, err := c.UploadFile(ctx, "sb_dir", "tmp/fb404.bin", bytes.NewReader(fbPayload)); err != nil || res.Size != int64(len(fbPayload)) {
+		t.Fatalf("404 fallback UploadFile: %+v, %v", res, err)
+	}
+	fbOut.Reset()
+	if _, err := c.DownloadFile(ctx, "sb_dir", "tmp/fb404.bin", &fbOut); err != nil || fbOut.String() != "legacy fallback payload" {
+		t.Fatalf("404 fallback DownloadFile: %q, %v", fbOut.String(), err)
+	}
+	gwMu.Lock()
+	if gwLegacyCalls != 4 {
+		t.Fatalf("expected 4 legacy calls after 404 fallback, got %d", gwLegacyCalls)
+	}
+	gwDirectMode = "409"
+	gwMu.Unlock()
+
+	// 7. Non-fallback error (409) must be returned immediately without calling legacy /files.
+	_, err = c.DownloadFile(ctx, "sb_dir", "tmp/err.bin", io.Discard)
+	var apiErr *rsibox.APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusConflict {
+		t.Fatalf("expected 409 APIError, got %v", err)
+	}
+	gwMu.Lock()
+	if gwLegacyCalls != 4 {
+		t.Fatalf("409 unexpectedly fell back to legacy /files (calls=%d)", gwLegacyCalls)
+	}
+	gwMu.Unlock()
+}

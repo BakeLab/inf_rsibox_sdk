@@ -1,6 +1,8 @@
 import {
   type AuthOptions,
   IDEMPOTENCY_KEY_RE,
+  isLoopbackHost,
+  isValidToken,
   type ResolvedConfig,
   resolveConfig,
 } from "./auth.js";
@@ -25,6 +27,8 @@ export type ExecResponse = components["schemas"]["ExecResponse"];
 export type ExecOutputResponse = components["schemas"]["ExecOutputResponse"];
 export type FilePutResponse = components["schemas"]["FilePutResponse"];
 export type FileDownloadReceipt = components["schemas"]["FileDownloadReceipt"];
+export type DirectFileTransferRequest = components["schemas"]["DirectFileTransferRequest"];
+export type DirectFileTransferResponse = components["schemas"]["DirectFileTransferResponse"];
 export type MeResponse = components["schemas"]["MeResponse"];
 export type ProjectListResponse = components["schemas"]["ProjectListResponse"];
 export type ProjectOffersResponse = components["schemas"]["ProjectOffersResponse"];
@@ -75,6 +79,27 @@ function validateIdempotencyKey(key?: string): string {
   if (key === undefined) return `rsibox-${randomHex(16)}`;
   if (!IDEMPOTENCY_KEY_RE.test(key)) throw new Error("invalid Idempotency-Key");
   return key;
+}
+
+function validateDirectTransferUrl(rawUrl: string, baseUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (!parsed.host || parsed.username || parsed.password || parsed.hash) {
+    return null;
+  }
+  if (parsed.protocol === "https:") {
+    return trimmed;
+  }
+  if (parsed.protocol === "http:" && baseUrl.startsWith("http://") && isLoopbackHost(parsed.hostname)) {
+    return trimmed;
+  }
+  return null;
 }
 
 function normalizeGuestPath(raw: string): string {
@@ -454,7 +479,7 @@ export class RsiboxClient {
     throw new Error("unreachable retry exhaustion");
   }
 
-  // ── Compute (/compute/*) — 15 operations ──────────────────────────────────
+  // ── Compute (/compute/*) — 16 operations ──────────────────────────────────
 
   computeHealth(signal?: AbortSignal): Promise<ComputeHealthResponse> {
     return this.requestJson("GET", "/compute/healthz", { compute: true, signal });
@@ -603,6 +628,57 @@ export class RsiboxClient {
     });
   }
 
+  createSandboxDirectFileTransfer(
+    sandboxId: string,
+    req: DirectFileTransferRequest,
+    signal?: AbortSignal,
+  ): Promise<DirectFileTransferResponse> {
+    return this.requestJson(
+      "POST",
+      `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/files/direct-transfer`,
+      {
+        compute: true,
+        body: req,
+        signal,
+      },
+    );
+  }
+
+  private async tryDirectFileTransfer(
+    sandboxId: string,
+    req: DirectFileTransferRequest,
+    baseUrl: string,
+    signal?: AbortSignal,
+  ): Promise<{ url: string; token: string } | null> {
+    let ticket: DirectFileTransferResponse;
+    try {
+      ticket = await this.createSandboxDirectFileTransfer(sandboxId, req, signal);
+    } catch (err: unknown) {
+      if (
+        err instanceof RsiboxAPIError &&
+        (err.status === 404 || err.status === 405 || err.status === 501)
+      ) {
+        return null;
+      }
+      throw err;
+    }
+
+    if (!ticket.available || !ticket.url || !ticket.token) {
+      return null;
+    }
+    if (!isValidToken(ticket.token)) {
+      return null;
+    }
+    if (ticket.method && ticket.method.toUpperCase() !== req.op.toUpperCase()) {
+      return null;
+    }
+    const validUrl = validateDirectTransferUrl(ticket.url, baseUrl);
+    if (!validUrl) {
+      return null;
+    }
+    return { url: validUrl, token: ticket.token };
+  }
+
   async uploadFile(
     sandboxId: string,
     guestPath: string,
@@ -611,13 +687,46 @@ export class RsiboxClient {
   ): Promise<FilePutResponse> {
     const cfg = await this.getConfig();
     const path = normalizeGuestPath(guestPath);
+    if (opts?.mode !== undefined) {
+      if (!Number.isInteger(opts.mode) || opts.mode < 0 || opts.mode > 0o777) {
+        throw new Error("file mode must be an integer between 0 and 0o777");
+      }
+    }
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
     const digest = await sha256Hex(bytes);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+
+    const directReq: DirectFileTransferRequest =
+      opts?.mode !== undefined ? { op: "put", path, mode: opts.mode } : { op: "put", path };
+    const direct = await this.tryDirectFileTransfer(sandboxId, directReq, cfg.baseUrl, opts?.signal);
+    if (direct) {
+      // Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
+      const res = await this.fetchImpl(direct.url, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${direct.token}`,
+          Accept: "application/json",
+          "Content-Type": "application/octet-stream",
+          "X-BB-File-Size": String(bytes.byteLength),
+          "X-BB-File-SHA256": digest,
+        },
+        body: copy,
+        redirect: "error",
+        signal: opts?.signal,
+      });
+      if (!res.ok) throw await parseAPIError(res);
+      const receipt = (await res.json()) as FilePutResponse;
+      if (receipt.size !== bytes.byteLength || receipt.sha256.toLowerCase() !== digest) {
+        throw new Error(
+          "upload receipt does not match source size and SHA-256; reconcile destination before retrying",
+        );
+      }
+      return receipt;
+    }
 
     const form = new FormData();
     const partName = opts?.filename ?? path.split("/").pop() ?? "file";
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
     form.append("file", new Blob([copy], { type: "application/octet-stream" }), partName);
 
     const headers: Record<string, string> = {
@@ -629,9 +738,6 @@ export class RsiboxClient {
     };
     if (cfg.project) headers["X-Breadboard-Project"] = cfg.project;
     if (opts?.mode !== undefined) {
-      if (!Number.isInteger(opts.mode) || opts.mode < 0 || opts.mode > 0o777) {
-        throw new Error("file mode must be an integer between 0 and 0o777");
-      }
       headers["X-BB-File-Mode"] = String(opts.mode);
     }
 
@@ -661,18 +767,39 @@ export class RsiboxClient {
   ): Promise<DownloadFileResult> {
     const cfg = await this.getConfig();
     const path = normalizeGuestPath(guestPath);
-    const url = this.buildUrl(
-      cfg.baseUrl,
-      `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/files`,
-      { path },
-    );
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${cfg.token}`,
-      Accept: "multipart/mixed",
-    };
-    if (cfg.project) headers["X-Breadboard-Project"] = cfg.project;
 
-    const res = await this.fetchImpl(url, { method: "GET", headers, signal: opts?.signal });
+    let res: Response;
+    const direct = await this.tryDirectFileTransfer(
+      sandboxId,
+      { op: "get", path },
+      cfg.baseUrl,
+      opts?.signal,
+    );
+    if (direct) {
+      // Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
+      res = await this.fetchImpl(direct.url, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${direct.token}`,
+          Accept: "multipart/mixed",
+        },
+        redirect: "error",
+        signal: opts?.signal,
+      });
+    } else {
+      const url = this.buildUrl(
+        cfg.baseUrl,
+        `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/files`,
+        { path },
+      );
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${cfg.token}`,
+        Accept: "multipart/mixed",
+      };
+      if (cfg.project) headers["X-Breadboard-Project"] = cfg.project;
+
+      res = await this.fetchImpl(url, { method: "GET", headers, signal: opts?.signal });
+    }
     if (!res.ok) throw await parseAPIError(res);
     const boundary = parseBoundary(res.headers.get("content-type") ?? "");
     if (!res.body) throw new Error("download response has no body stream");

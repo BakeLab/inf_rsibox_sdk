@@ -227,6 +227,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/compute/v1/sandboxes/{sandbox_id}/files/direct-transfer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Mint a short-lived direct-to-node file transfer ticket
+         * @description Issues a single-use, HMAC-signed transfer ticket and short-lived node URL so clients can stream file bytes directly to or from the sandbox's node without routing file data through the control plane. Returns available=false when direct file transfer is unavailable so callers can fall back to /compute/v1/sandboxes/{sandbox_id}/files.
+         */
+        post: operations["createSandboxDirectFileTransfer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/me": {
         parameters: {
             query?: never;
@@ -651,6 +671,26 @@ export interface components {
             /** Format: int64 */
             size: number;
             sha256: string;
+        };
+        /** @description Requests a short-lived direct-to-node file transfer ticket for a running sandbox. */
+        DirectFileTransferRequest: {
+            /** @enum {string} */
+            op: "put" | "get";
+            path: string;
+            mode?: number | null;
+        };
+        /** @description Direct-to-node transfer capability negotiation and short-lived signed transfer ticket. When available is false, callers should fall back to /compute/v1/sandboxes/{sandbox_id}/files. */
+        DirectFileTransferResponse: {
+            available: boolean;
+            reason?: string;
+            url?: string;
+            /** @enum {string} */
+            method?: "PUT" | "GET";
+            token?: string;
+            /** Format: date-time */
+            expires_at?: string;
+            /** Format: int64 */
+            max_bytes?: number;
         };
         UserSummary: {
             id: string;
@@ -1330,6 +1370,41 @@ export interface operations {
             };
             400: components["responses"]["ComputeError"];
             404: components["responses"]["ComputeError"];
+        };
+    };
+    createSandboxDirectFileTransfer: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
+                "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];
+            };
+            path: {
+                sandbox_id: components["parameters"]["SandboxID"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DirectFileTransferRequest"];
+            };
+        };
+        responses: {
+            /** @description Direct transfer capability negotiation and signed ticket */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DirectFileTransferResponse"];
+                };
+            };
+            400: components["responses"]["ComputeError"];
+            401: components["responses"]["ComputeError"];
+            404: components["responses"]["ComputeError"];
+            409: components["responses"]["ComputeError"];
+            429: components["responses"]["ComputeError"];
+            500: components["responses"]["ComputeError"];
         };
     };
     getMe: {

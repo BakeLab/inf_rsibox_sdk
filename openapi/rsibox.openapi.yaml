@@ -496,6 +496,46 @@ paths:
         '404':
           $ref: '#/components/responses/ComputeError'
 
+  /compute/v1/sandboxes/{sandbox_id}/files/direct-transfer:
+    post:
+      operationId: createSandboxDirectFileTransfer
+      tags: [compute]
+      summary: Mint a short-lived direct-to-node file transfer ticket
+      description: >-
+        Issues a single-use, HMAC-signed transfer ticket and short-lived node
+        URL so clients can stream file bytes directly to or from the sandbox's
+        node without routing file data through the control plane. Returns
+        available=false when direct file transfer is unavailable so callers can
+        fall back to /compute/v1/sandboxes/{sandbox_id}/files.
+      parameters:
+        - $ref: '#/components/parameters/ProjectHeader'
+        - $ref: '#/components/parameters/SandboxID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DirectFileTransferRequest'
+      responses:
+        '200':
+          description: Direct transfer capability negotiation and signed ticket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DirectFileTransferResponse'
+        '400':
+          $ref: '#/components/responses/ComputeError'
+        '401':
+          $ref: '#/components/responses/ComputeError'
+        '404':
+          $ref: '#/components/responses/ComputeError'
+        '409':
+          $ref: '#/components/responses/ComputeError'
+        '429':
+          $ref: '#/components/responses/ComputeError'
+        '500':
+          $ref: '#/components/responses/ComputeError'
+
   # ── Discovery (/v1/*) ───────────────────────────────────────────────────────
 
   /v1/me:
@@ -1383,6 +1423,53 @@ components:
           format: int64
         sha256:
           type: string
+
+    DirectFileTransferRequest:
+      type: object
+      additionalProperties: false
+      description: Requests a short-lived direct-to-node file transfer ticket for a running sandbox.
+      required: [op, path]
+      properties:
+        op:
+          type: string
+          enum: [put, get]
+        path:
+          type: string
+          minLength: 1
+        mode:
+          type: integer
+          minimum: 0
+          maximum: 511
+          nullable: true
+          x-omitempty: true
+
+    DirectFileTransferResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        Direct-to-node transfer capability negotiation and short-lived signed
+        transfer ticket. When available is false, callers should fall back to
+        /compute/v1/sandboxes/{sandbox_id}/files.
+      required: [available]
+      properties:
+        available:
+          type: boolean
+        reason:
+          type: string
+        url:
+          type: string
+        method:
+          type: string
+          enum: [PUT, GET]
+        token:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        max_bytes:
+          type: integer
+          format: int64
+          minimum: 1
 
     # ── Discovery Schemas ─────────────────────────────────────────────────────
 

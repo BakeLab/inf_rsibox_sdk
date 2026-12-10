@@ -13,6 +13,8 @@ export type {
   CreateNodeEnrollTicketRequest,
   CreateSandboxRequest,
   CreditsResponse,
+  DirectFileTransferRequest,
+  DirectFileTransferResponse,
   DownloadFileResult,
   EnrolledNodeListResponse,
   ExecCreatedResponse,

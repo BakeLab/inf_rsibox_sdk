@@ -16,12 +16,12 @@ export interface AuthOptions {
   project?: string;
 }
 
-function isLoopbackHost(hostname: string): boolean {
+export function isLoopbackHost(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   return lower === "localhost" || lower === "127.0.0.1" || lower === "::1" || lower.startsWith("127.");
 }
 
-function isValidToken(token: string): boolean {
+export function isValidToken(token: string): boolean {
   if (!token) return false;
   for (let i = 0; i < token.length; i++) {
     const code = token.charCodeAt(i);

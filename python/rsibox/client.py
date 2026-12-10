@@ -15,11 +15,12 @@ import urllib.error
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, BinaryIO, Self
+from typing import Any, BinaryIO, Literal, Self
 
 from ._types import (
     ComputeHealthResponse,
     CreditsResponse,
+    DirectFileTransferResponse,
     EnrolledNodeListResponse,
     ExecCreatedResponse,
     ExecOutputResponse,
@@ -42,8 +43,8 @@ from ._types import (
     SetNodeProjectsResponse,
     UnenrollNodeResponse,
 )
-from .auth import IDEMPOTENCY_KEY_RE, resolve_config
-from .errors import ExecWaitTimeout, parse_api_error
+from .auth import IDEMPOTENCY_KEY_RE, _is_loopback, _token_valid, resolve_config
+from .errors import ExecWaitTimeout, RsiboxAPIError, parse_api_error
 
 _TERMINAL_SANDBOX_STATES = frozenset({"failed", "terminated"})
 _TERMINAL_EXEC_STATES = frozenset({"succeeded", "failed", "cancelled", "timed_out"})
@@ -94,6 +95,26 @@ def _validate_idempotency_key(key: str | None) -> str:
     if not IDEMPOTENCY_KEY_RE.fullmatch(key):
         raise ValueError("invalid Idempotency-Key")
     return key
+
+
+def _validate_direct_transfer_url(
+    raw_url: str,
+    base_scheme: str,
+) -> urllib.parse.SplitResult | None:
+    parsed = urllib.parse.urlsplit(raw_url.strip())
+    if (
+        not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        return parsed
+    if scheme == "http" and base_scheme == "http" and _is_loopback(parsed.hostname):
+        return parsed
+    return None
 
 
 def _parse_multipart_boundary(content_type: str) -> str:
@@ -267,13 +288,19 @@ class RsiboxClient:
         self.close()
 
     def _open_conn(self, timeout_s: float | None) -> http.client.HTTPConnection:
-        host = self._parsed.hostname or ""
-        port = self._parsed.port
+        return self._open_url_conn(self._parsed, timeout_s)
+
+    def _open_url_conn(
+        self,
+        parsed: urllib.parse.SplitResult,
+        timeout_s: float | None,
+    ) -> http.client.HTTPConnection:
+        host = parsed.hostname or ""
+        port = parsed.port
         timeout = self.timeout_s if timeout_s is None else timeout_s
-        if self._parsed.scheme == "https":
-            return http.client.HTTPSConnection(
-                host, port=port, timeout=timeout, context=self._ssl_ctx
-            )
+        if parsed.scheme.lower() == "https":
+            ctx = self._ssl_ctx if self._ssl_ctx is not None else ssl.create_default_context()
+            return http.client.HTTPSConnection(host, port=port, timeout=timeout, context=ctx)
         return http.client.HTTPConnection(host, port=port, timeout=timeout)
 
     def _build_headers(
@@ -367,7 +394,7 @@ class RsiboxClient:
                 continue
             raise err
 
-    # ── Compute (/compute/*) — 15 operations ──────────────────────────────────
+    # ── Compute (/compute/*) — 16 operations ──────────────────────────────────
 
     def compute_health(self) -> ComputeHealthResponse:
         return self._request_json("GET", "/compute/healthz", compute=True)
@@ -552,6 +579,139 @@ class RsiboxClient:
             timeout_s=max(self.timeout_s, wait_s + 15.0),
         )
 
+    def create_sandbox_direct_file_transfer(
+        self,
+        sandbox_id: str,
+        op: Literal["put", "get"],
+        path: str,
+        *,
+        mode: int | None = None,
+    ) -> DirectFileTransferResponse:
+        """Mint a short-lived direct-to-node file transfer ticket."""
+        sid = urllib.parse.quote(sandbox_id, safe="")
+        body: dict[str, Any] = {"op": op, "path": path}
+        if mode is not None:
+            body["mode"] = mode
+        return self._request_json(
+            "POST",
+            f"/compute/v1/sandboxes/{sid}/files/direct-transfer",
+            body=body,
+            compute=True,
+        )
+
+    def _try_direct_file_transfer(
+        self,
+        sandbox_id: str,
+        op: Literal["put", "get"],
+        guest_path: str,
+        *,
+        mode: int | None = None,
+    ) -> tuple[urllib.parse.SplitResult, str] | None:
+        try:
+            ticket = self.create_sandbox_direct_file_transfer(
+                sandbox_id, op, guest_path, mode=mode
+            )
+        except RsiboxAPIError as exc:
+            if exc.status in (404, 405, 501):
+                return None
+            raise
+
+        if not ticket.get("available"):
+            return None
+        raw_url = ticket.get("url")
+        token = ticket.get("token")
+        method = ticket.get("method")
+        if not isinstance(raw_url, str) or not isinstance(token, str) or not _token_valid(token):
+            return None
+        if method is not None and str(method).upper() != op.upper():
+            return None
+        parsed = _validate_direct_transfer_url(raw_url, self._parsed.scheme.lower())
+        if parsed is None:
+            return None
+        return parsed, token
+
+    def _upload_file_direct(
+        self,
+        parsed: urllib.parse.SplitResult,
+        ticket_token: str,
+        source: BinaryIO,
+        *,
+        size: int | None,
+        sha256: str | None,
+        timeout_s: float | None,
+    ) -> FilePutResponse:
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+        # Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
+        headers: dict[str, str] = {
+            "Authorization": f"Bearer {ticket_token}",
+            "User-Agent": "rsibox-python/1.4.0",
+            "Accept": "application/json",
+            "Content-Type": "application/octet-stream",
+        }
+        use_chunked = size is None
+        if use_chunked:
+            headers["Transfer-Encoding"] = "chunked"
+        else:
+            headers["Content-Length"] = str(size)
+            headers["X-BB-File-Size"] = str(size)
+        if sha256 is not None:
+            headers["X-BB-File-SHA256"] = sha256.lower()
+
+        conn = self._open_url_conn(
+            parsed, timeout_s if timeout_s is not None else max(self.timeout_s, 120.0)
+        )
+        digest = hashlib.sha256()
+        sent_bytes = 0
+
+        def send_bytes(data: bytes) -> None:
+            if not data:
+                return
+            if use_chunked:
+                conn.send(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+            else:
+                conn.send(data)
+
+        try:
+            conn.putrequest("PUT", target)
+            for k, v in headers.items():
+                conn.putheader(k, v)
+            conn.endheaders()
+
+            while True:
+                chunk = source.read(_CHUNK_SIZE)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                sent_bytes += len(chunk)
+                send_bytes(chunk)
+            if use_chunked:
+                conn.send(b"0\r\n\r\n")
+
+            resp = conn.getresponse()
+            raw = resp.read()
+            resp_headers = dict(resp.getheaders())
+            status = resp.status
+        except TimeoutError:
+            raise
+        except (http.client.HTTPException, OSError) as exc:
+            raise urllib.error.URLError(str(exc)) from exc
+        finally:
+            conn.close()
+
+        if not (200 <= status < 300):
+            raise parse_api_error(status, resp_headers, raw)
+
+        receipt = json.loads(raw.decode("utf-8"))
+        actual_sha = digest.hexdigest()
+        if receipt.get("size") != sent_bytes or str(receipt.get("sha256", "")).lower() != actual_sha:
+            raise ValueError(
+                "upload receipt does not match source size and SHA-256; "
+                "reconcile destination before retrying"
+            )
+        return {"size": sent_bytes, "sha256": actual_sha}
+
     def upload_file(
         self,
         sandbox_id: str,
@@ -564,8 +724,22 @@ class RsiboxClient:
         filename: str | None = None,
         timeout_s: float | None = None,
     ) -> FilePutResponse:
-        """Stream a file upload as multipart/form-data and verify the returned receipt."""
+        """Stream a file upload (direct-first with fallback) and verify the returned receipt."""
         guest_path = _normalize_guest_path(path)
+        if mode is not None and (mode < 0 or mode > 0o777):
+            raise ValueError("file mode must be between 0 and 0o777")
+
+        direct = self._try_direct_file_transfer(sandbox_id, "put", guest_path, mode=mode)
+        if direct is not None:
+            return self._upload_file_direct(
+                direct[0],
+                direct[1],
+                source,
+                size=size,
+                sha256=sha256,
+                timeout_s=timeout_s,
+            )
+
         sid = urllib.parse.quote(sandbox_id, safe="")
         boundary = f"rsibox{secrets.token_hex(16)}"
         part_name = (filename or posixpath.basename(guest_path) or "file").replace('"', "_")
@@ -585,8 +759,6 @@ class RsiboxClient:
             },
         )
         if mode is not None:
-            if mode < 0 or mode > 0o777:
-                raise ValueError("file mode must be between 0 and 0o777")
             headers["X-BB-File-Mode"] = str(mode)
         if size is not None:
             headers["X-BB-File-Size"] = str(size)
@@ -681,12 +853,29 @@ class RsiboxClient:
         *,
         timeout_s: float | None = None,
     ) -> FileDownloadReceipt:
-        """Stream a guest file into sink and strictly verify the trailing JSON receipt."""
+        """Stream a guest file (direct-first with fallback) and verify the trailing JSON receipt."""
         guest_path = _normalize_guest_path(path)
-        sid = urllib.parse.quote(sandbox_id, safe="")
-        target = self._encode_path(f"/compute/v1/sandboxes/{sid}/files", {"path": guest_path})
-        headers = self._build_headers(compute=True, extra={"Accept": "multipart/mixed"})
-        conn = self._open_conn(timeout_s if timeout_s is not None else max(self.timeout_s, 120.0))
+        eff_timeout = timeout_s if timeout_s is not None else max(self.timeout_s, 120.0)
+
+        direct = self._try_direct_file_transfer(sandbox_id, "get", guest_path)
+        if direct is not None:
+            parsed, ticket_token = direct
+            target = parsed.path or "/"
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+            # Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
+            headers = {
+                "Authorization": f"Bearer {ticket_token}",
+                "User-Agent": "rsibox-python/1.4.0",
+                "Accept": "multipart/mixed",
+            }
+            conn = self._open_url_conn(parsed, eff_timeout)
+        else:
+            sid = urllib.parse.quote(sandbox_id, safe="")
+            target = self._encode_path(f"/compute/v1/sandboxes/{sid}/files", {"path": guest_path})
+            headers = self._build_headers(compute=True, extra={"Accept": "multipart/mixed"})
+            conn = self._open_conn(eff_timeout)
+
         try:
             conn.request("GET", target, headers=headers)
             resp = conn.getresponse()

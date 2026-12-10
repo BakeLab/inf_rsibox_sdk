@@ -649,3 +649,119 @@ func TestEnrollAndNodesList(t *testing.T) {
 		t.Fatalf("unexpected nodes list JSON:\n%s", out)
 	}
 }
+
+func TestBoxDirectFileTransfer(t *testing.T) {
+	const putToken = "cli_direct_put_ticket_01"
+	const getToken = "cli_direct_get_ticket_02"
+
+	var (
+		mu             sync.Mutex
+		stored         []byte
+		nodePutCalls   int
+		nodeGetCalls   int
+		gwLegacyCalls  int
+	)
+
+	nodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Authorization"), testAPIKey) {
+			t.Errorf("CLI leaked RSIBox API key to direct node")
+		}
+		if r.Header.Get("X-Breadboard-Project") != "" {
+			t.Errorf("CLI leaked X-Breadboard-Project to direct node")
+		}
+		switch r.Method {
+		case http.MethodPut:
+			if r.Header.Get("Authorization") != "Bearer "+putToken {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			body, _ := io.ReadAll(r.Body)
+			sum := sha256.Sum256(body)
+			mu.Lock()
+			stored = body
+			nodePutCalls++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"size": len(body), "sha256": hex.EncodeToString(sum[:])})
+		case http.MethodGet:
+			if r.Header.Get("Authorization") != "Bearer "+getToken {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			mu.Lock()
+			data := append([]byte(nil), stored...)
+			nodeGetCalls++
+			mu.Unlock()
+			sum := sha256.Sum256(data)
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			p1, _ := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/octet-stream"}})
+			_, _ = p1.Write(data)
+			p2, _ := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"application/json"}})
+			_ = json.NewEncoder(p2).Encode(map[string]any{"size": len(data), "sha256": hex.EncodeToString(sum[:])})
+			_ = mw.Close()
+			w.Header().Set("Content-Type", "multipart/mixed; boundary="+mw.Boundary())
+			_, _ = w.Write(buf.Bytes())
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(nodeSrv.Close)
+
+	gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_dir/files/direct-transfer" {
+			var req struct {
+				Op string `json:"op"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			tok, method := putToken, "PUT"
+			if req.Op == "get" {
+				tok, method = getToken, "GET"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"available": true,
+				"url":       nodeSrv.URL + "/v1/direct-file",
+				"method":    method,
+				"token":     tok,
+			})
+			return
+		}
+		if r.URL.Path == "/compute/v1/sandboxes/sb_dir/files" {
+			mu.Lock()
+			gwLegacyCalls++
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(gwSrv.Close)
+
+	setupCLIEnv(t, gwSrv.URL, testAPIKey)
+	t.Setenv("RSIBOX_PROJECT", "default")
+
+	tmpDir := t.TempDir()
+	srcFile := filepath.Join(tmpDir, "direct.bin")
+	dstFile := filepath.Join(tmpDir, "downloaded.bin")
+	payload := []byte("cli direct-first payload bytes\n")
+	if err := os.WriteFile(srcFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, _, err := runCLI(t, "box", "upload", "--mode", "0644", "sb_dir", srcFile, "tmp/direct.bin")
+	if err != nil || !strings.Contains(out, "Uploaded") {
+		t.Fatalf("box upload direct failed: err=%v out=%q", err, out)
+	}
+	out, _, err = runCLI(t, "box", "download", "sb_dir", "tmp/direct.bin", dstFile)
+	if err != nil || !strings.Contains(out, "Downloaded") {
+		t.Fatalf("box download direct failed: err=%v out=%q", err, out)
+	}
+	got, err := os.ReadFile(dstFile)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("downloaded bytes = %q, want %q (err=%v)", got, payload, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if nodePutCalls != 1 || nodeGetCalls != 1 || gwLegacyCalls != 0 {
+		t.Fatalf("unexpected call counts: nodePut=%d nodeGet=%d gwLegacy=%d", nodePutCalls, nodeGetCalls, gwLegacyCalls)
+	}
+}

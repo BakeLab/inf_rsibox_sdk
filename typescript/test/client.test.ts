@@ -398,4 +398,183 @@ describe("RsiboxClient (TypeScript)", () => {
     await assert.rejects(() => client.downloadFile("sb_1", "tmp/file.bin"), /incomplete/);
     truncateDownload = false;
   });
+
+  it("uses direct-first file transfer without leaking credentials and falls back cleanly", async () => {
+    const apiKey = "rsi_test_ts_secret_key_999";
+    const putTicket = "ts_direct_put_ticket_01";
+    const getTicket = "ts_direct_get_ticket_02";
+    const nodeReqs: { method: string; path: string; headers: http.IncomingHttpHeaders; body: Buffer }[] = [];
+    let nodeStored = Buffer.alloc(0);
+    let nodeCorruptGet = false;
+    let nodeLeaked = false;
+
+    const nodeServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks);
+        const u = new URL(req.url ?? "/", "http://127.0.0.1");
+        nodeReqs.push({ method: req.method ?? "GET", path: u.pathname, headers: req.headers, body: rawBody });
+        if (String(req.headers.authorization ?? "").includes(apiKey) || req.headers["x-breadboard-project"]) {
+          nodeLeaked = true;
+        }
+        if (req.method === "PUT" && u.pathname === "/v1/direct-file") {
+          if (req.headers.authorization !== `Bearer ${putTicket}`) {
+            res.writeHead(401);
+            res.end();
+            return;
+          }
+          nodeStored = rawBody;
+          const sha256 = crypto.createHash("sha256").update(rawBody).digest("hex");
+          const out = Buffer.from(JSON.stringify({ size: rawBody.length, sha256 }), "utf8");
+          res.writeHead(200, { "Content-Type": "application/json", "Content-Length": String(out.length) });
+          res.end(out);
+          return;
+        }
+        if (req.method === "GET" && u.pathname === "/v1/direct-file") {
+          if (req.headers.authorization !== `Bearer ${getTicket}`) {
+            res.writeHead(401);
+            res.end();
+            return;
+          }
+          const boundary = "tsdirectboundary";
+          const receipt = nodeCorruptGet ? { size: nodeStored.length, sha256: "0".repeat(64) } : undefined;
+          const wire = buildMultipartMixed(boundary, nodeStored, receipt);
+          res.writeHead(200, {
+            "Content-Type": `multipart/mixed; boundary="${boundary}"`,
+            "Content-Length": String(wire.length),
+          });
+          res.end(wire);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    const nodeUrl = await new Promise<string>((resolve) => {
+      nodeServer.listen(0, "127.0.0.1", () => {
+        const addr = nodeServer.address();
+        assert(addr && typeof addr === "object");
+        resolve(`http://127.0.0.1:${addr.port}/v1/direct-file`);
+      });
+    });
+
+    let directMode: "available" | "unavailable" | "404" | "409" = "available";
+    let legacyCalls = 0;
+    const gwServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks);
+        const u = new URL(req.url ?? "/", "http://127.0.0.1");
+        const sendJson = (status: number, body: unknown) => {
+          const buf = Buffer.from(JSON.stringify(body), "utf8");
+          res.writeHead(status, { "Content-Type": "application/json", "Content-Length": String(buf.length) });
+          res.end(buf);
+        };
+
+        if (req.method === "POST" && u.pathname === "/compute/v1/sandboxes/sb_dir/files/direct-transfer") {
+          const body = JSON.parse(rawBody.toString("utf8")) as { op: "put" | "get"; path: string; mode?: number };
+          if (directMode === "404") return sendJson(404, { error: { code: "not_found", detail: "unsupported" } });
+          if (directMode === "409") return sendJson(409, { error: { code: "sandbox_not_live", detail: "not live" } });
+          if (directMode === "unavailable") return sendJson(200, { available: false, reason: "node_no_direct_file" });
+          return sendJson(200, {
+            available: true,
+            url: nodeUrl,
+            method: body.op === "get" ? "GET" : "PUT",
+            token: body.op === "get" ? getTicket : putTicket,
+            max_bytes: 1073741824,
+          });
+        }
+        if (req.method === "POST" && u.pathname === "/compute/v1/sandboxes/sb_dir/files") {
+          legacyCalls++;
+          const ct = String(req.headers["content-type"] ?? "");
+          const boundary = ct.split("boundary=")[1]?.trim().replace(/^"|"$/g, "") ?? "";
+          const sep = Buffer.from("\r\n\r\n");
+          const start = rawBody.indexOf(sep) + sep.length;
+          const end = rawBody.lastIndexOf(Buffer.from(`\r\n--${boundary}`));
+          const fileBytes = rawBody.subarray(start, end);
+          const sha256 = crypto.createHash("sha256").update(fileBytes).digest("hex");
+          return sendJson(200, { size: fileBytes.length, sha256 });
+        }
+        if (req.method === "GET" && u.pathname === "/compute/v1/sandboxes/sb_dir/files") {
+          legacyCalls++;
+          const fb = Buffer.from("legacy ts fallback");
+          const wire = buildMultipartMixed("tsfbboundary", fb);
+          res.writeHead(200, {
+            "Content-Type": 'multipart/mixed; boundary="tsfbboundary"',
+            "Content-Length": String(wire.length),
+          });
+          res.end(wire);
+          return;
+        }
+        sendJson(404, { error: { code: "not_found", detail: "not found" } });
+      });
+    });
+
+    const gwUrl = await new Promise<string>((resolve) => {
+      gwServer.listen(0, "127.0.0.1", () => {
+        const addr = gwServer.address();
+        assert(addr && typeof addr === "object");
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+
+    try {
+      const client = new RsiboxClient({ baseUrl: gwUrl, apiKey, project: "team-direct" });
+      const payload = Buffer.from("direct typescript binary bytes\n".repeat(16), "utf8");
+      const expectedSha = crypto.createHash("sha256").update(payload).digest("hex");
+
+      // 1. Direct PUT + GET with 0 legacy /files calls and zero credential leaks.
+      const putRes = await client.uploadFile("sb_dir", "tmp/direct.bin", payload, { mode: 0o640 });
+      assert.equal(putRes.size, payload.length);
+      assert.equal(putRes.sha256, expectedSha);
+      assert.equal(legacyCalls, 0);
+      assert.equal(nodeLeaked, false);
+      assert.equal(nodeReqs[0]?.method, "PUT");
+      assert.equal(nodeReqs[0]?.headers.authorization, `Bearer ${putTicket}`);
+      assert.equal(nodeReqs[0]?.headers["content-type"], "application/octet-stream");
+      assert.equal(nodeReqs[0]?.headers["x-bb-file-size"], String(payload.length));
+      assert.equal(nodeReqs[0]?.headers["x-bb-file-sha256"], expectedSha);
+      assert.equal(nodeReqs[0]?.headers["x-breadboard-project"], undefined);
+
+      const dlRes = await client.downloadFile("sb_dir", "tmp/direct.bin");
+      assert.deepEqual(Buffer.from(dlRes.data), payload);
+      assert.equal(dlRes.sha256, expectedSha);
+      assert.equal(legacyCalls, 0);
+      assert.equal(nodeLeaked, false);
+      assert.equal(nodeReqs[1]?.method, "GET");
+      assert.equal(nodeReqs[1]?.headers.authorization, `Bearer ${getTicket}`);
+      assert.equal(nodeReqs[1]?.headers["x-breadboard-project"], undefined);
+
+      // 2. Corrupted direct GET receipt rejected.
+      nodeCorruptGet = true;
+      await assert.rejects(() => client.downloadFile("sb_dir", "tmp/direct.bin"), /SHA-256/);
+      nodeCorruptGet = false;
+
+      // 3. Fallback on available: false.
+      directMode = "unavailable";
+      assert.equal((await client.uploadFile("sb_dir", "tmp/fb.bin", Buffer.from("fb1"))).size, 3);
+      assert.equal(Buffer.from((await client.downloadFile("sb_dir", "tmp/fb.bin")).data).toString("utf8"), "legacy ts fallback");
+      assert.equal(legacyCalls, 2);
+
+      // 4. Fallback on 404.
+      directMode = "404";
+      assert.equal((await client.uploadFile("sb_dir", "tmp/fb2.bin", Buffer.from("fb2"))).size, 3);
+      assert.equal(Buffer.from((await client.downloadFile("sb_dir", "tmp/fb2.bin")).data).toString("utf8"), "legacy ts fallback");
+      assert.equal(legacyCalls, 4);
+
+      // 5. Non-fallback 409 surfaces directly without hitting legacy /files.
+      directMode = "409";
+      await assert.rejects(
+        () => client.downloadFile("sb_dir", "tmp/err.bin"),
+        (err: unknown) => err instanceof RsiboxAPIError && err.status === 409,
+      );
+      assert.equal(legacyCalls, 4);
+    } finally {
+      await new Promise<void>((resolve) => gwServer.close(() => resolve()));
+      await new Promise<void>((resolve) => nodeServer.close(() => resolve()));
+    }
+  });
 });

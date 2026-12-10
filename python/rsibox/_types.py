@@ -6,7 +6,7 @@ Do not edit manually; run scripts/generate.sh.
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 
 class ComputeErrorResponse(TypedDict):
@@ -272,6 +272,22 @@ class FileDownloadReceipt(TypedDict):
     sha256: str
 
 
+class DirectFileTransferRequest(TypedDict):
+    op: Literal["put", "get"]
+    path: str
+    mode: NotRequired[int | None]
+
+
+class DirectFileTransferResponse(TypedDict):
+    available: bool
+    reason: NotRequired[str]
+    url: NotRequired[str]
+    method: NotRequired[Literal["PUT", "GET"]]
+    token: NotRequired[str]
+    expires_at: NotRequired[str]
+    max_bytes: NotRequired[int]
+
+
 class UserSummary(TypedDict):
     id: str
     email: str
@@ -487,6 +503,8 @@ __all__ = [
     "ExecOutputResponse",
     "FilePutResponse",
     "FileDownloadReceipt",
+    "DirectFileTransferRequest",
+    "DirectFileTransferResponse",
     "UserSummary",
     "OrganizationSummary",
     "MeResponse",

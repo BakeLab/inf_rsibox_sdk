@@ -19,6 +19,18 @@ const (
 	Xpu  AcceleratorClass = "xpu"
 )
 
+// Defines values for DirectFileTransferRequestOp.
+const (
+	Get DirectFileTransferRequestOp = "get"
+	Put DirectFileTransferRequestOp = "put"
+)
+
+// Defines values for DirectFileTransferResponseMethod.
+const (
+	GET DirectFileTransferResponseMethod = "GET"
+	PUT DirectFileTransferResponseMethod = "PUT"
+)
+
 // Defines values for GpuAvailability.
 const (
 	High GpuAvailability = "high"
@@ -126,6 +138,30 @@ type CreditsResponse struct {
 	ProjectId         *string              `json:"project_id,omitempty"`
 	SpentLast24hMicro int64                `json:"spent_last_24h_micro"`
 }
+
+// DirectFileTransferRequest Requests a short-lived direct-to-node file transfer ticket for a running sandbox.
+type DirectFileTransferRequest struct {
+	Mode *int                        `json:"mode,omitempty"`
+	Op   DirectFileTransferRequestOp `json:"op"`
+	Path string                      `json:"path"`
+}
+
+// DirectFileTransferRequestOp defines model for DirectFileTransferRequest.Op.
+type DirectFileTransferRequestOp string
+
+// DirectFileTransferResponse Direct-to-node transfer capability negotiation and short-lived signed transfer ticket. When available is false, callers should fall back to /compute/v1/sandboxes/{sandbox_id}/files.
+type DirectFileTransferResponse struct {
+	Available bool                              `json:"available"`
+	ExpiresAt *time.Time                        `json:"expires_at,omitempty"`
+	MaxBytes  *int64                            `json:"max_bytes,omitempty"`
+	Method    *DirectFileTransferResponseMethod `json:"method,omitempty"`
+	Reason    *string                           `json:"reason,omitempty"`
+	Token     *string                           `json:"token,omitempty"`
+	Url       *string                           `json:"url,omitempty"`
+}
+
+// DirectFileTransferResponseMethod defines model for DirectFileTransferResponse.Method.
+type DirectFileTransferResponseMethod string
 
 // EnrolledNode defines model for EnrolledNode.
 type EnrolledNode struct {
@@ -657,6 +693,12 @@ type PutSandboxFileParams struct {
 	XBBFileSHA256 *string `json:"X-BB-File-SHA256,omitempty"`
 }
 
+// CreateSandboxDirectFileTransferParams defines parameters for CreateSandboxDirectFileTransfer.
+type CreateSandboxDirectFileTransferParams struct {
+	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
+	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+}
+
 // GetSandboxGPUStatusParams defines parameters for GetSandboxGPUStatus.
 type GetSandboxGPUStatusParams struct {
 	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
@@ -720,6 +762,9 @@ type ExecSandboxJSONRequestBody = ExecSandboxRequest
 
 // PutSandboxFileMultipartRequestBody defines body for PutSandboxFile for multipart/form-data ContentType.
 type PutSandboxFileMultipartRequestBody PutSandboxFileMultipartBody
+
+// CreateSandboxDirectFileTransferJSONRequestBody defines body for CreateSandboxDirectFileTransfer for application/json ContentType.
+type CreateSandboxDirectFileTransferJSONRequestBody = DirectFileTransferRequest
 
 // SetSandboxNetworkJSONRequestBody defines body for SetSandboxNetwork for application/json ContentType.
 type SetSandboxNetworkJSONRequestBody = SandboxNetworkRequest
