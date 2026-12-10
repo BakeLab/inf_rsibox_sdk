@@ -1,0 +1,580 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { RsiboxAPIError, RsiboxClient } from "../src/index.js";
+
+function sampleSandbox(id = "sb_1", state = "running", network: "gateway" | "none" = "gateway") {
+  return {
+    id,
+    name: "demo",
+    project_id: "default",
+    state,
+    lifecycle_seq: 2,
+    state_reason_code: null,
+    state_reason: null,
+    state_changed_ms: 1700000001000,
+    created_ms: 1700000000000,
+    terminated_ms: null,
+    retry_count: 0,
+    network,
+    allowed_hosts: [] as string[],
+    region: "us-west-1",
+    hardware: {
+      profile: "hw_01234567",
+      cpu: { arch: "x86_64" },
+      cpu_model: "epyc-9555",
+      cpu_sockets: 1,
+      gpu_model: "rtx5080",
+      peer_group: null,
+      memory_channels: 12,
+      memory_speed_mhz: 6400,
+    },
+    tunnels: [{ port: 8080, host: "demo.example.net", tls_port: 443 }],
+    spec: {
+      runtime: "sandbox-vm" as const,
+      cpu: { vcpus: 4, memory_mb: 8192, exclusive: true },
+      accelerator: { model: "rtx5080", count: 1 },
+      disk_mb: 20480,
+      network,
+    },
+  };
+}
+
+function buildMultipartMixed(
+  boundary: string,
+  payload: Buffer,
+  receipt?: { size: number; sha256: string },
+): Buffer {
+  const actual = receipt ?? {
+    size: payload.length,
+    sha256: crypto.createHash("sha256").update(payload).digest("hex"),
+  };
+  return Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`, "ascii"),
+    payload,
+    Buffer.from(`\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n`, "ascii"),
+    Buffer.from(JSON.stringify(actual), "utf8"),
+    Buffer.from(`\r\n--${boundary}--\r\n`, "ascii"),
+  ]);
+}
+
+describe("RsiboxClient (TypeScript)", () => {
+  let server: http.Server;
+  let baseUrl = "";
+  const requests: { method: string; path: string; headers: http.IncomingHttpHeaders; body: Buffer }[] = [];
+  let retryOnce = 0;
+  let execPolls = 0;
+  let waitPolls = 0;
+  let boxNetwork: "gateway" | "none" = "none";
+  let boxHosts: string[] = [];
+  const downloadBytes = Buffer.from("rsibox typescript download stream!\n".repeat(32), "utf8");
+  let corruptReceipt = false;
+  let truncateDownload = false;
+
+  before(async () => {
+    server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks);
+        const u = new URL(req.url ?? "/", "http://127.0.0.1");
+        requests.push({ method: req.method ?? "GET", path: u.pathname, headers: req.headers, body: rawBody });
+
+        const sendJson = (status: number, body: unknown, extraHeaders: Record<string, string> = {}) => {
+          const buf = Buffer.from(JSON.stringify(body), "utf8");
+          res.writeHead(status, {
+            "Content-Type": "application/json",
+            "Content-Length": String(buf.length),
+            "X-Request-Id": "req_ts_01",
+            ...extraHeaders,
+          });
+          res.end(buf);
+        };
+
+        if (retryOnce > 0) {
+          retryOnce--;
+          sendJson(
+            503,
+            { error: { code: "service_busy", detail: "Busy" } },
+            { "X-BB-Error-Code": "service_busy", "Retry-After": "0.01" },
+          );
+          return;
+        }
+
+        const p = u.pathname;
+        const m = req.method ?? "GET";
+
+        if (m === "GET" && p === "/compute/healthz") {
+          return sendJson(200, { ok: true, sandbox_features: ["ingress"] });
+        }
+        if (m === "POST" && p === "/compute/v1/sandboxes") {
+          return sendJson(200, sampleSandbox("sb_created", "queued"));
+        }
+        if (m === "GET" && p === "/compute/v1/sandboxes/by-create-key") {
+          return sendJson(200, sampleSandbox("sb_recovered", "running"));
+        }
+        if (m === "GET" && p === "/compute/v1/sandboxes") {
+          return sendJson(200, { items: [sampleSandbox("sb_1")], next_cursor: null });
+        }
+        if (m === "GET" && p === "/compute/v1/sandboxes/sb_1") {
+          const box = sampleSandbox("sb_1", "running", boxNetwork);
+          box.allowed_hosts = [...boxHosts];
+          return sendJson(200, box);
+        }
+        if (m === "GET" && p === "/compute/v1/sandboxes/sb_boot") {
+          return sendJson(200, sampleSandbox("sb_boot", "queued"));
+        }
+        if (m === "GET" && p === "/compute/v1/sandboxes/sb_boot/wait") {
+          waitPolls++;
+          return sendJson(200, sampleSandbox("sb_boot", waitPolls === 1 ? "starting" : "running"));
+        }
+        if (m === "GET" && p === "/compute/v1/sandboxes/sb_1/gpu") {
+          return sendJson(200, { observed_ms: 1700000005000, devices: [{ model: "rtx5080", utilization_ratio: 0.5 }] });
+        }
+        if (m === "GET" && p === "/compute/v1/sandboxes/sb_1/events") {
+          return sendJson(200, {
+            items: [{ seq: 1, ts_ms: 1700000000000, state: "running", reason_code: null, reason: null }],
+            truncated: false,
+          });
+        }
+        if (m === "POST" && p === "/compute/v1/sandboxes/sb_1/network") {
+          const body = JSON.parse(rawBody.toString("utf8")) as { network: "gateway" | "none"; allowed_hosts?: string[] };
+          boxNetwork = body.network;
+          boxHosts = body.allowed_hosts ?? [];
+          return sendJson(200, { sandbox_id: "sb_1", network: boxNetwork, allowed_hosts: boxHosts });
+        }
+        if (m === "POST" && p === "/compute/v1/sandboxes/sb_1/stop") {
+          return sendJson(200, { sandbox_id: "sb_1", state: "terminating" });
+        }
+        if (m === "POST" && p === "/compute/v1/sandboxes/sb_1/exec") {
+          return sendJson(200, { exec_id: "exec_1", run_id: "run_1" });
+        }
+        if (m === "GET" && p === "/compute/v1/execs/exec_1") {
+          return sendJson(200, {
+            exec_id: "exec_1",
+            run_id: "run_1",
+            sandbox_id: "sb_1",
+            state: "succeeded",
+            exit_code: 0,
+            oom_killed: false,
+          });
+        }
+        if (m === "GET" && p === "/compute/v1/execs/exec_1/output") {
+          execPolls++;
+          if (execPolls === 1) {
+            return sendJson(200, {
+              exec: { exec_id: "exec_1", run_id: "run_1", sandbox_id: "sb_1", state: "running", exit_code: null, oom_killed: null },
+              stdout: { segments: [{ id: 1, ts_ms: 1, timestamp: "2026-01-01T00:00:00Z", data: "hi " }], next_since: 1 },
+              stderr: { segments: [], next_since: 0 },
+              output_complete: false,
+            });
+          }
+          return sendJson(200, {
+            exec: { exec_id: "exec_1", run_id: "run_1", sandbox_id: "sb_1", state: "succeeded", exit_code: 0, oom_killed: false },
+            stdout: { segments: [{ id: 2, ts_ms: 2, timestamp: "2026-01-01T00:00:01Z", data: "there\n" }], next_since: 2 },
+            stderr: { segments: [{ id: 1, ts_ms: 2, timestamp: "2026-01-01T00:00:01Z", data: "err\n" }], next_since: 1 },
+            output_complete: true,
+          });
+        }
+        if (m === "POST" && p === "/compute/v1/sandboxes/sb_1/files") {
+          const ct = String(req.headers["content-type"] ?? "");
+          const boundary = ct.split("boundary=")[1]?.trim().replace(/^"|"$/g, "") ?? "";
+          const sep = Buffer.from("\r\n\r\n");
+          const start = rawBody.indexOf(sep) + sep.length;
+          const end = rawBody.lastIndexOf(Buffer.from(`\r\n--${boundary}`));
+          const fileBytes = rawBody.subarray(start, end);
+          const sha256 = crypto.createHash("sha256").update(fileBytes).digest("hex");
+          return sendJson(200, { size: fileBytes.length, sha256 });
+        }
+        if (m === "GET" && p === "/compute/v1/sandboxes/sb_1/files") {
+          const boundary = "tsdlboundary";
+          const receipt = corruptReceipt ? { size: downloadBytes.length, sha256: "0".repeat(64) } : undefined;
+          let wire = buildMultipartMixed(boundary, downloadBytes, receipt);
+          if (truncateDownload) wire = wire.subarray(0, Math.floor(wire.length / 2));
+          res.writeHead(200, {
+            "Content-Type": `multipart/mixed; boundary="${boundary}"`,
+            "Content-Length": String(wire.length),
+          });
+          res.end(wire);
+          return;
+        }
+        if (m === "GET" && p === "/v1/me") {
+          return sendJson(200, {
+            user: { id: "usr_1", email: "dev@example.com", name: "Dev" },
+            organization: { id: "org_1", name: "Acme", slug: "acme", role: "owner" },
+            project_id: null,
+            via: "api_key",
+          });
+        }
+        if (m === "GET" && p === "/v1/projects") {
+          return sendJson(200, {
+            items: [{ id: "prj_1", slug: "default", name: "Default", created_at: 1, active_sandboxes: 1, api_keys: 1, spent_30d_micro: 0 }],
+          });
+        }
+        if (m === "GET" && p === "/v1/projects/default/offers") {
+          return sendJson(200, {
+            project: "default",
+            gpus: { models: ["rtx5080"], classes: ["cuda"], offered: ["rtx5080"], per_gpu_limits: [] },
+            limits: { max_sandboxes: 5, max_accelerators: 2, max_vcpus: 32, max_memory_mb: 65536, max_life_seconds: 3600 },
+          });
+        }
+        if (m === "GET" && p === "/v1/prices") {
+          return sendJson(200, { currency: "USD", credits_per_usd: 1, items: [] });
+        }
+        if (m === "GET" && p === "/v1/hardware") {
+          return sendJson(200, { items: [sampleSandbox().hardware] });
+        }
+        if (m === "GET" && p === "/v1/credits") {
+          return sendJson(200, { next_expiry: null, balance_micro: 1000000, balance: 1.0, granted_micro: 1000000, spent_last_24h_micro: 0, ledger: [] });
+        }
+        if (m === "POST" && p === "/v1/nodes/enroll-ticket") {
+          return sendJson(201, {
+            node_id: "node_1",
+            name: "worker-a",
+            organization: "acme",
+            project: "default",
+            zone: "external",
+            endpoint: "https://rsibox.ai",
+            enroll_ticket: "tkt_example_1",
+            expires_at_ms: 1700003600000,
+          });
+        }
+        if (m === "GET" && p === "/v1/nodes") {
+          return sendJson(200, { items: [] });
+        }
+        if (m === "PUT" && p === "/v1/nodes/worker-a/projects") {
+          const body = JSON.parse(rawBody.toString("utf8")) as { projects: string[] };
+          return sendJson(200, { node_id: "node_1", projects: body.projects });
+        }
+        if (m === "DELETE" && p === "/v1/nodes/worker-a") {
+          return sendJson(200, { node_id: "node_1", name: "worker-a", status: "unenrolled" });
+        }
+        if (p === "/compute/v1/sandboxes/err_503") {
+          return sendJson(503, { error: { code: "compute_unavailable", detail: "Disabled" } }, { "X-BB-Error-Code": "compute_unavailable" });
+        }
+
+        sendJson(404, { error: { code: "not_found", detail: "Not found" } });
+      });
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address();
+        if (addr && typeof addr === "object") {
+          baseUrl = `http://127.0.0.1:${addr.port}`;
+        }
+        resolve();
+      });
+    });
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it("supports all 25 operations and file transfers", async () => {
+    const client = new RsiboxClient({
+      baseUrl,
+      apiKey: "rsi_test_token_typescript_123",
+      project: "default",
+    });
+
+    assert.equal((await client.computeHealth()).ok, true);
+    assert.equal((await client.createSandbox({ name: "demo", spec: { network: "none" } })).id, "sb_created");
+    assert.equal((await client.getSandboxByCreateKey("k1")).id, "sb_recovered");
+    assert.equal((await client.listSandboxes({ limit: 10, state: ["running"] })).items.length, 1);
+    assert.equal((await client.getSandbox("sb_1")).region, "us-west-1");
+    assert.equal((await client.waitSandbox("sb_boot", "queued", 5)).state, "starting");
+    assert.equal((await client.getSandboxGPUStatus("sb_1")).devices[0]?.model, "rtx5080");
+    assert.equal((await client.getSandboxEvents("sb_1")).items.length, 1);
+    assert.equal((await client.setSandboxNetwork("sb_1", { network: "gateway", allowed_hosts: [] }, 5)).network, "gateway");
+    assert.equal((await client.stopSandbox("sb_1")).state, "terminating");
+    assert.equal((await client.execSandbox("sb_1", { cmd: ["echo", "hi"] })).exec_id, "exec_1");
+    assert.equal((await client.getExec("exec_1")).exit_code, 0);
+    assert.equal((await client.getExecOutput("exec_1")).stdout.segments[0]?.data, "hi ");
+
+    const putRes = await client.uploadFile("sb_1", "tmp/demo.txt", Buffer.from("hello ts"), { mode: 0o644 });
+    assert.equal(putRes.size, 8);
+    const dlRes = await client.downloadFile("sb_1", "tmp/demo.txt");
+    assert.deepEqual(Buffer.from(dlRes.data), downloadBytes);
+
+    assert.equal((await client.getMe()).organization?.slug, "acme");
+    assert.equal((await client.listProjects()).items[0]?.slug, "default");
+    assert.equal((await client.getProjectOffers("default")).project, "default");
+    assert.equal((await client.listPrices("default")).currency, "USD");
+    assert.equal((await client.listHardware("default")).items.length, 1);
+    assert.equal((await client.getCredits()).balance, 1.0);
+
+    assert.equal((await client.createNodeEnrollTicket({ name: "worker-a" })).node_id, "node_1");
+    assert.equal((await client.listEnrolledNodes({ org: "acme" })).items.length, 0);
+    assert.deepEqual((await client.setNodeProjects("worker-a", ["default"], "acme")).projects, ["default"]);
+    assert.equal((await client.unenrollNode("worker-a", "acme")).status, "unenrolled");
+  });
+
+  it("retries only on 429/502/503 with Retry-After and supports helpers", async () => {
+    const client = new RsiboxClient({ baseUrl, apiKey: "rsi_test_token_typescript_123" });
+    retryOnce = 1;
+    const beforeCount = requests.length;
+    const created = await client.createSandbox({ spec: { network: "none" } }, { idempotencyKey: "ts-idem-1" });
+    assert.equal(created.id, "sb_created");
+    assert.equal(requests.length - beforeCount, 2);
+    assert.equal(requests[beforeCount]?.headers["idempotency-key"], "ts-idem-1");
+    assert.equal(requests[beforeCount + 1]?.headers["idempotency-key"], "ts-idem-1");
+
+    const noRetryBefore = requests.length;
+    await assert.rejects(
+      () => client.getSandbox("err_503"),
+      (err: unknown) => err instanceof RsiboxAPIError && err.status === 503 && !err.isRetryable,
+    );
+    assert.equal(requests.length - noRetryBefore, 1);
+
+    execPolls = 0;
+    const outChunks: string[] = [];
+    const runRes = await client.runCommand("sb_1", { cmd: ["echo", "hi"] }, { onStdout: (c) => outChunks.push(c) });
+    assert.equal(runRes.stdout, "hi there\n");
+    assert.equal(runRes.stderr, "err\n");
+    assert.equal(outChunks.join(""), "hi there\n");
+
+    // packageSet switches none -> gateway -> none
+    execPolls = 0;
+    boxNetwork = "none";
+    boxHosts = [];
+    const pkg = await client.packageSet("sb_1", "accelerator");
+    assert.equal(pkg.exitCode, 0);
+    assert.equal(boxNetwork, "none");
+  });
+
+  it("discovers session and project from XDG_CONFIG_HOME", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rsibox-ts-test-"));
+    const prevXdg = process.env.XDG_CONFIG_HOME;
+    const prevKey = process.env.RSIBOX_API_KEY;
+    const prevProj = process.env.RSIBOX_PROJECT;
+    const prevUrl = process.env.RSIBOX_API_URL;
+    try {
+      process.env.XDG_CONFIG_HOME = tmp;
+      process.env.RSIBOX_API_URL = baseUrl;
+      delete process.env.RSIBOX_API_KEY;
+      delete process.env.RSIBOX_PROJECT;
+
+      const dir = path.join(tmp, "rsibox");
+      fs.mkdirSync(dir, { recursive: true });
+      const sessHash = crypto.createHash("sha256").update(baseUrl).digest("hex");
+      fs.writeFileSync(
+        path.join(dir, `session-${sessHash}.json`),
+        JSON.stringify({ access_token: "sess_ts_tok", expires_at: 9999999999, account: "usr_1/org_1" }),
+      );
+      const projScope = `${baseUrl}\0account\0usr_1/org_1`;
+      const projHash = crypto.createHash("sha256").update(projScope).digest("hex");
+      fs.writeFileSync(path.join(dir, `project-${projHash}.json`), JSON.stringify("team-beta"));
+
+      const client = new RsiboxClient();
+      await client.computeHealth();
+      const last = requests[requests.length - 1];
+      assert.equal(last?.headers.authorization, "Bearer sess_ts_tok");
+      assert.equal(last?.headers["x-breadboard-project"], "team-beta");
+    } finally {
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = prevXdg;
+      if (prevKey === undefined) delete process.env.RSIBOX_API_KEY;
+      else process.env.RSIBOX_API_KEY = prevKey;
+      if (prevProj === undefined) delete process.env.RSIBOX_PROJECT;
+      else process.env.RSIBOX_PROJECT = prevProj;
+      if (prevUrl === undefined) delete process.env.RSIBOX_API_URL;
+      else process.env.RSIBOX_API_URL = prevUrl;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects corrupted or truncated download receipts", async () => {
+    const client = new RsiboxClient({ baseUrl, apiKey: "rsi_test_token_typescript_123" });
+    corruptReceipt = true;
+    await assert.rejects(() => client.downloadFile("sb_1", "tmp/file.bin"), /SHA-256/);
+    corruptReceipt = false;
+    truncateDownload = true;
+    await assert.rejects(() => client.downloadFile("sb_1", "tmp/file.bin"), /incomplete/);
+    truncateDownload = false;
+  });
+
+  it("uses direct-first file transfer without leaking credentials and falls back cleanly", async () => {
+    const apiKey = "rsi_test_ts_secret_key_999";
+    const putTicket = "ts_direct_put_ticket_01";
+    const getTicket = "ts_direct_get_ticket_02";
+    const nodeReqs: { method: string; path: string; headers: http.IncomingHttpHeaders; body: Buffer }[] = [];
+    let nodeStored = Buffer.alloc(0);
+    let nodeCorruptGet = false;
+    let nodeLeaked = false;
+
+    const nodeServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks);
+        const u = new URL(req.url ?? "/", "http://127.0.0.1");
+        nodeReqs.push({ method: req.method ?? "GET", path: u.pathname, headers: req.headers, body: rawBody });
+        if (String(req.headers.authorization ?? "").includes(apiKey) || req.headers["x-breadboard-project"]) {
+          nodeLeaked = true;
+        }
+        if (req.method === "PUT" && u.pathname === "/v1/direct-file") {
+          if (req.headers.authorization !== `Bearer ${putTicket}`) {
+            res.writeHead(401);
+            res.end();
+            return;
+          }
+          nodeStored = rawBody;
+          const sha256 = crypto.createHash("sha256").update(rawBody).digest("hex");
+          const out = Buffer.from(JSON.stringify({ size: rawBody.length, sha256 }), "utf8");
+          res.writeHead(200, { "Content-Type": "application/json", "Content-Length": String(out.length) });
+          res.end(out);
+          return;
+        }
+        if (req.method === "GET" && u.pathname === "/v1/direct-file") {
+          if (req.headers.authorization !== `Bearer ${getTicket}`) {
+            res.writeHead(401);
+            res.end();
+            return;
+          }
+          const boundary = "tsdirectboundary";
+          const receipt = nodeCorruptGet ? { size: nodeStored.length, sha256: "0".repeat(64) } : undefined;
+          const wire = buildMultipartMixed(boundary, nodeStored, receipt);
+          res.writeHead(200, {
+            "Content-Type": `multipart/mixed; boundary="${boundary}"`,
+            "Content-Length": String(wire.length),
+          });
+          res.end(wire);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    const nodeUrl = await new Promise<string>((resolve) => {
+      nodeServer.listen(0, "127.0.0.1", () => {
+        const addr = nodeServer.address();
+        assert(addr && typeof addr === "object");
+        resolve(`http://127.0.0.1:${addr.port}/v1/direct-file`);
+      });
+    });
+
+    let directMode: "available" | "unavailable" | "404" | "409" = "available";
+    let legacyCalls = 0;
+    const gwServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks);
+        const u = new URL(req.url ?? "/", "http://127.0.0.1");
+        const sendJson = (status: number, body: unknown) => {
+          const buf = Buffer.from(JSON.stringify(body), "utf8");
+          res.writeHead(status, { "Content-Type": "application/json", "Content-Length": String(buf.length) });
+          res.end(buf);
+        };
+
+        if (req.method === "POST" && u.pathname === "/compute/v1/sandboxes/sb_dir/files/direct-transfer") {
+          const body = JSON.parse(rawBody.toString("utf8")) as { op: "put" | "get"; path: string; mode?: number };
+          if (directMode === "404") return sendJson(404, { error: { code: "not_found", detail: "unsupported" } });
+          if (directMode === "409") return sendJson(409, { error: { code: "sandbox_not_live", detail: "not live" } });
+          if (directMode === "unavailable") return sendJson(200, { available: false, reason: "node_no_direct_file" });
+          return sendJson(200, {
+            available: true,
+            url: nodeUrl,
+            method: body.op === "get" ? "GET" : "PUT",
+            token: body.op === "get" ? getTicket : putTicket,
+            max_bytes: 1073741824,
+          });
+        }
+        if (req.method === "POST" && u.pathname === "/compute/v1/sandboxes/sb_dir/files") {
+          legacyCalls++;
+          const ct = String(req.headers["content-type"] ?? "");
+          const boundary = ct.split("boundary=")[1]?.trim().replace(/^"|"$/g, "") ?? "";
+          const sep = Buffer.from("\r\n\r\n");
+          const start = rawBody.indexOf(sep) + sep.length;
+          const end = rawBody.lastIndexOf(Buffer.from(`\r\n--${boundary}`));
+          const fileBytes = rawBody.subarray(start, end);
+          const sha256 = crypto.createHash("sha256").update(fileBytes).digest("hex");
+          return sendJson(200, { size: fileBytes.length, sha256 });
+        }
+        if (req.method === "GET" && u.pathname === "/compute/v1/sandboxes/sb_dir/files") {
+          legacyCalls++;
+          const fb = Buffer.from("legacy ts fallback");
+          const wire = buildMultipartMixed("tsfbboundary", fb);
+          res.writeHead(200, {
+            "Content-Type": 'multipart/mixed; boundary="tsfbboundary"',
+            "Content-Length": String(wire.length),
+          });
+          res.end(wire);
+          return;
+        }
+        sendJson(404, { error: { code: "not_found", detail: "not found" } });
+      });
+    });
+
+    const gwUrl = await new Promise<string>((resolve) => {
+      gwServer.listen(0, "127.0.0.1", () => {
+        const addr = gwServer.address();
+        assert(addr && typeof addr === "object");
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+
+    try {
+      const client = new RsiboxClient({ baseUrl: gwUrl, apiKey, project: "team-direct" });
+      const payload = Buffer.from("direct typescript binary bytes\n".repeat(16), "utf8");
+      const expectedSha = crypto.createHash("sha256").update(payload).digest("hex");
+
+      // 1. Direct PUT + GET with 0 legacy /files calls and zero credential leaks.
+      const putRes = await client.uploadFile("sb_dir", "tmp/direct.bin", payload, { mode: 0o640 });
+      assert.equal(putRes.size, payload.length);
+      assert.equal(putRes.sha256, expectedSha);
+      assert.equal(legacyCalls, 0);
+      assert.equal(nodeLeaked, false);
+      assert.equal(nodeReqs[0]?.method, "PUT");
+      assert.equal(nodeReqs[0]?.headers.authorization, `Bearer ${putTicket}`);
+      assert.equal(nodeReqs[0]?.headers["content-type"], "application/octet-stream");
+      assert.equal(nodeReqs[0]?.headers["x-bb-file-size"], String(payload.length));
+      assert.equal(nodeReqs[0]?.headers["x-bb-file-sha256"], expectedSha);
+      assert.equal(nodeReqs[0]?.headers["x-breadboard-project"], undefined);
+
+      const dlRes = await client.downloadFile("sb_dir", "tmp/direct.bin");
+      assert.deepEqual(Buffer.from(dlRes.data), payload);
+      assert.equal(dlRes.sha256, expectedSha);
+      assert.equal(legacyCalls, 0);
+      assert.equal(nodeLeaked, false);
+      assert.equal(nodeReqs[1]?.method, "GET");
+      assert.equal(nodeReqs[1]?.headers.authorization, `Bearer ${getTicket}`);
+      assert.equal(nodeReqs[1]?.headers["x-breadboard-project"], undefined);
+
+      // 2. Corrupted direct GET receipt rejected.
+      nodeCorruptGet = true;
+      await assert.rejects(() => client.downloadFile("sb_dir", "tmp/direct.bin"), /SHA-256/);
+      nodeCorruptGet = false;
+
+      // 3. Fallback on available: false.
+      directMode = "unavailable";
+      assert.equal((await client.uploadFile("sb_dir", "tmp/fb.bin", Buffer.from("fb1"))).size, 3);
+      assert.equal(Buffer.from((await client.downloadFile("sb_dir", "tmp/fb.bin")).data).toString("utf8"), "legacy ts fallback");
+      assert.equal(legacyCalls, 2);
+
+      // 4. Fallback on 404.
+      directMode = "404";
+      assert.equal((await client.uploadFile("sb_dir", "tmp/fb2.bin", Buffer.from("fb2"))).size, 3);
+      assert.equal(Buffer.from((await client.downloadFile("sb_dir", "tmp/fb2.bin")).data).toString("utf8"), "legacy ts fallback");
+      assert.equal(legacyCalls, 4);
+
+      // 5. Non-fallback 409 surfaces directly without hitting legacy /files.
+      directMode = "409";
+      await assert.rejects(
+        () => client.downloadFile("sb_dir", "tmp/err.bin"),
+        (err: unknown) => err instanceof RsiboxAPIError && err.status === 409,
+      );
+      assert.equal(legacyCalls, 4);
+    } finally {
+      await new Promise<void>((resolve) => gwServer.close(() => resolve()));
+      await new Promise<void>((resolve) => nodeServer.close(() => resolve()));
+    }
+  });
+});

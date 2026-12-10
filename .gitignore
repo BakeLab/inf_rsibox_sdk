@@ -1,0 +1,16 @@
+# Build & test artifacts
+/dist/
+/go/bin/
+/cli/rsibox
+/cli/rsibox.exe
+/python/.rsibox-go-build/
+/python/build/
+/python/dist/
+/python/*.egg-info/
+/python/.pytest_cache/
+/python/.ruff_cache/
+**/__pycache__/
+*.pyc
+/typescript/node_modules/
+/typescript/dist/
+.DS_Store

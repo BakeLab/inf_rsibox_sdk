@@ -1,0 +1,16 @@
+title = "RSIBox SDK secret scanning configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "rsibox-api-key"
+description = "RSIBox API key"
+regex = '''\brsi_[A-Za-z0-9_-]{20,}\b'''
+keywords = ["rsi_"]
+
+[allowlist]
+description = "Allow clearly synthetic test and documentation placeholders"
+regexes = [
+  '''\brsi_(?:test|example)_[A-Za-z0-9_-]*\b''',
+]

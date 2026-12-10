@@ -1,0 +1,1070 @@
+import {
+  type AuthOptions,
+  IDEMPOTENCY_KEY_RE,
+  isLoopbackHost,
+  isValidToken,
+  type ResolvedConfig,
+  resolveConfig,
+} from "./auth.js";
+import { ExecWaitTimeout, parseAPIError, RsiboxAPIError } from "./errors.js";
+import type { components } from "./schema.js";
+
+export type ComputeHealthResponse = components["schemas"]["ComputeHealthResponse"];
+export type CreateSandboxRequest = components["schemas"]["CreateSandboxRequest"];
+export type SandboxSpecRequest = components["schemas"]["SandboxSpecRequest"];
+export type SandboxResponse = components["schemas"]["SandboxResponse"];
+export type SandboxListResponse = components["schemas"]["SandboxListResponse"];
+export type SandboxRuntime = components["schemas"]["SandboxRuntime"];
+export type SandboxNetworkMode = components["schemas"]["SandboxNetworkMode"];
+export type SandboxNetworkRequest = components["schemas"]["SandboxNetworkRequest"];
+export type SandboxNetworkResponse = components["schemas"]["SandboxNetworkResponse"];
+export type SandboxStopResponse = components["schemas"]["SandboxStopResponse"];
+export type SandboxGPUStatus = components["schemas"]["SandboxGPUStatus"];
+export type SandboxLifecycleEventsResponse = components["schemas"]["SandboxLifecycleEventsResponse"];
+export type ExecSandboxRequest = components["schemas"]["ExecSandboxRequest"];
+export type ExecCreatedResponse = components["schemas"]["ExecCreatedResponse"];
+export type ExecResponse = components["schemas"]["ExecResponse"];
+export type ExecOutputResponse = components["schemas"]["ExecOutputResponse"];
+export type FilePutResponse = components["schemas"]["FilePutResponse"];
+export type FileDownloadReceipt = components["schemas"]["FileDownloadReceipt"];
+export type DirectFileTransferRequest = components["schemas"]["DirectFileTransferRequest"];
+export type DirectFileTransferResponse = components["schemas"]["DirectFileTransferResponse"];
+export type MeResponse = components["schemas"]["MeResponse"];
+export type ProjectListResponse = components["schemas"]["ProjectListResponse"];
+export type ProjectOffersResponse = components["schemas"]["ProjectOffersResponse"];
+export type PriceListResponse = components["schemas"]["PriceListResponse"];
+export type HardwareListResponse = components["schemas"]["HardwareListResponse"];
+export type CreditsResponse = components["schemas"]["CreditsResponse"];
+export type CreateNodeEnrollTicketRequest = components["schemas"]["CreateNodeEnrollTicketRequest"];
+export type NodeEnrollTicketResponse = components["schemas"]["NodeEnrollTicketResponse"];
+export type EnrolledNodeListResponse = components["schemas"]["EnrolledNodeListResponse"];
+export type SetNodeProjectsResponse = components["schemas"]["SetNodeProjectsResponse"];
+export type UnenrollNodeResponse = components["schemas"]["UnenrollNodeResponse"];
+
+export interface RsiboxClientOptions extends AuthOptions {
+  timeoutMs?: number;
+  maxRetries?: number;
+  fetch?: typeof globalThis.fetch;
+}
+
+export interface RunCommandResult {
+  execId: string;
+  runId: string;
+  state: string;
+  exitCode: number | null;
+  oomKilled: boolean | null;
+  stdout: string;
+  stderr: string;
+}
+
+export interface DownloadFileResult {
+  data: Uint8Array;
+  size: number;
+  sha256: string;
+}
+
+const TERMINAL_SANDBOX_STATES = new Set(["failed", "terminated"]);
+const TERMINAL_EXEC_STATES = new Set(["done", "succeeded", "failed", "cancelled", "timed_out"]);
+const MAX_RETRY_WAIT_MS = 25_000;
+const ARCH_X86_HOSTS = ["geo.mirror.pkgbuild.com", "archive.archlinux.org"];
+const ARCH_ARM_HOSTS = ["mirror.archlinuxarm.org", "*.mirror.archlinuxarm.org"];
+
+function randomHex(bytes: number): string {
+  const arr = new Uint8Array(bytes);
+  globalThis.crypto.getRandomValues(arr);
+  return Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function validateIdempotencyKey(key?: string): string {
+  if (key === undefined) return `rsibox-${randomHex(16)}`;
+  if (!IDEMPOTENCY_KEY_RE.test(key)) throw new Error("invalid Idempotency-Key");
+  return key;
+}
+
+function validateDirectTransferUrl(rawUrl: string, baseUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (!parsed.host || parsed.username || parsed.password || parsed.hash) {
+    return null;
+  }
+  if (parsed.protocol === "https:") {
+    return trimmed;
+  }
+  if (parsed.protocol === "http:" && baseUrl.startsWith("http://") && isLoopbackHost(parsed.hostname)) {
+    return trimmed;
+  }
+  return null;
+}
+
+function normalizeGuestPath(raw: string): string {
+  if (!raw || raw.length > 4096 || /[\0\r\n]/.test(raw) || raw.startsWith("\\") || raw[1] === ":") {
+    throw new Error("guest file path must be a relative Unix path such as tmp/file");
+  }
+  const normalized = raw.replace(/^\/+/, "");
+  if (!normalized || normalized.endsWith("/") || normalized.endsWith("\\")) {
+    throw new Error("guest file path must name a file, not a directory");
+  }
+  const segments = normalized.split("/");
+  let depth = 0;
+  for (const seg of segments) {
+    if (seg === "..") {
+      if (--depth < 0) throw new Error("guest file path escapes the guest root");
+    } else if (seg && seg !== ".") {
+      depth++;
+    }
+  }
+  const last = segments[segments.length - 1];
+  if (depth === 0 || last === "." || last === "..") {
+    throw new Error("guest file path must name a file, not a directory");
+  }
+  return normalized;
+}
+
+async function sha256Hex(data: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(data.byteLength);
+  copy.set(data);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", copy);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function parseBoundary(contentType: string): string {
+  const match =
+    /^multipart\/mixed\s*;\s*boundary=(?:"([A-Za-z0-9'()+_,./:=?-]{1,70})"|([A-Za-z0-9'()+_,./:=?-]{1,70}))\s*$/i.exec(
+      contentType.trim(),
+    );
+  const boundary = match?.[1] ?? match?.[2];
+  if (!boundary) {
+    throw new Error(`unsupported download content type "${contentType}": multipart/mixed required`);
+  }
+  return boundary;
+}
+
+function indexOfBytes(haystack: Uint8Array, needle: Uint8Array): number {
+  if (needle.length === 0 || haystack.length < needle.length) return -1;
+  outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function parsePartHeaders(raw: Uint8Array): Record<string, string> {
+  const text = new TextDecoder("latin1").decode(raw);
+  const headers: Record<string, string> = {};
+  for (const line of text.split("\r\n")) {
+    if (!line) continue;
+    const idx = line.indexOf(":");
+    if (idx < 1) throw new Error("malformed multipart header");
+    headers[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+  }
+  return headers;
+}
+
+interface IncrementalSha256 {
+  update(chunk: Uint8Array): void;
+  digestHex(): Promise<string>;
+}
+
+async function createIncrementalSha256(): Promise<IncrementalSha256> {
+  if (typeof process !== "undefined" && process.versions?.node) {
+    const crypto = await import("node:crypto");
+    const h = crypto.createHash("sha256");
+    return {
+      update(chunk: Uint8Array) {
+        h.update(chunk);
+      },
+      async digestHex() {
+        return h.digest("hex");
+      },
+    };
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  return {
+    update(chunk: Uint8Array) {
+      chunks.push(chunk);
+      total += chunk.length;
+    },
+    async digestHex() {
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        merged.set(c, off);
+        off += c.length;
+      }
+      return sha256Hex(merged);
+    },
+  };
+}
+
+async function parseMultipartDownload(
+  body: ReadableStream<Uint8Array>,
+  boundary: string,
+  onChunk?: (chunk: Uint8Array) => void | Promise<void>,
+): Promise<DownloadFileResult> {
+  const enc = new TextEncoder();
+  const openDelim = enc.encode(`--${boundary}\r\n`);
+  const nextDelim = enc.encode(`\r\n--${boundary}`);
+  const headerSep = enc.encode("\r\n\r\n");
+
+  const reader = body.getReader();
+  let buf: Uint8Array = new Uint8Array(0);
+  let eof = false;
+
+  async function readMore(minBytes: number): Promise<boolean> {
+    while (!eof && buf.length < minBytes) {
+      const { value, done } = await reader.read();
+      if (done) {
+        eof = true;
+        break;
+      }
+      if (value && value.length > 0) {
+        buf = concatBytes(buf, value);
+      }
+    }
+    return buf.length >= minBytes;
+  }
+
+  async function readUntil(needle: Uint8Array, maxSize: number): Promise<Uint8Array> {
+    while (true) {
+      const idx = indexOfBytes(buf, needle);
+      if (idx !== -1) {
+        const out = buf.slice(0, idx);
+        buf = buf.slice(idx + needle.length);
+        return out;
+      }
+      if (buf.length > maxSize) throw new Error("multipart section exceeded maximum size");
+      if (eof || !(await readMore(buf.length + 1))) {
+        throw new Error("incomplete multipart download stream");
+      }
+    }
+  }
+
+  async function expectPartHeader(expectedMedia: string): Promise<void> {
+    const rawHeaders = await readUntil(headerSep, 8192);
+    const headers = parsePartHeaders(rawHeaders);
+    const media = (headers["content-type"] ?? "").split(";", 1)[0]?.trim().toLowerCase();
+    if (media !== expectedMedia || headers["content-transfer-encoding"]) {
+      throw new Error(`invalid download ${expectedMedia} part`);
+    }
+  }
+
+  try {
+    await readMore(openDelim.length);
+    if (indexOfBytes(buf.subarray(0, openDelim.length), openDelim) !== 0) {
+      throw new Error("missing opening multipart boundary");
+    }
+    buf = buf.slice(openDelim.length);
+
+    await expectPartHeader("application/octet-stream");
+    const hasher = await createIncrementalSha256();
+    const collected: Uint8Array[] = [];
+    let written = 0;
+
+    async function emit(piece: Uint8Array): Promise<void> {
+      if (piece.length === 0) return;
+      hasher.update(piece);
+      written += piece.length;
+      if (onChunk) {
+        await onChunk(piece);
+      } else {
+        collected.push(piece);
+      }
+    }
+
+    while (true) {
+      const idx = indexOfBytes(buf, nextDelim);
+      if (idx !== -1) {
+        await emit(buf.slice(0, idx));
+        buf = buf.slice(idx + nextDelim.length);
+        break;
+      }
+      if (buf.length > nextDelim.length) {
+        const flushLen = buf.length - nextDelim.length;
+        await emit(buf.slice(0, flushLen));
+        buf = buf.slice(flushLen);
+      }
+      if (eof || !(await readMore(buf.length + 1))) {
+        throw new Error("incomplete download: truncated before receipt boundary");
+      }
+    }
+
+    await readMore(2);
+    if (buf[0] !== 0x0d || buf[1] !== 0x0a) {
+      throw new Error("missing receipt part after download bytes");
+    }
+    buf = buf.slice(2);
+
+    await expectPartHeader("application/json");
+    const receiptBytes = await readUntil(nextDelim, 1024);
+    if (receiptBytes.length > 1024) throw new Error("download receipt is too large");
+
+    await readMore(2);
+    if (buf[0] !== 0x2d || buf[1] !== 0x2d) {
+      throw new Error("unexpected part after download receipt");
+    }
+
+    // Drain to transport EOF so late disconnects fail the download.
+    while (!eof) {
+      const { done } = await reader.read();
+      if (done) eof = true;
+    }
+
+    let receipt: { size?: unknown; sha256?: unknown };
+    try {
+      receipt = JSON.parse(new TextDecoder("utf-8").decode(receiptBytes)) as {
+        size?: unknown;
+        sha256?: unknown;
+      };
+    } catch {
+      throw new Error("invalid JSON download receipt");
+    }
+
+    const digest = await hasher.digestHex();
+    if (
+      typeof receipt.size !== "number" ||
+      !Number.isSafeInteger(receipt.size) ||
+      typeof receipt.sha256 !== "string" ||
+      receipt.size !== written ||
+      receipt.sha256.toLowerCase() !== digest
+    ) {
+      throw new Error("download size or SHA-256 receipt missing or invalid");
+    }
+
+    let data: Uint8Array;
+    if (onChunk) {
+      data = new Uint8Array(0);
+    } else {
+      data = new Uint8Array(written);
+      let off = 0;
+      for (const c of collected) {
+        data.set(c, off);
+        off += c.length;
+      }
+    }
+    return { data, size: written, sha256: digest };
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("aborted"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export class RsiboxClient {
+  private readonly options: RsiboxClientOptions;
+  private readonly fetchImpl: typeof globalThis.fetch;
+  private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  private configPromise: Promise<ResolvedConfig> | null = null;
+
+  constructor(options: RsiboxClientOptions = {}) {
+    this.options = options;
+    this.fetchImpl = options.fetch ?? globalThis.fetch;
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.maxRetries = options.maxRetries ?? 5;
+  }
+
+  private getConfig(): Promise<ResolvedConfig> {
+    if (!this.configPromise) {
+      this.configPromise = resolveConfig(this.options);
+    }
+    return this.configPromise;
+  }
+
+  private buildUrl(
+    baseUrl: string,
+    path: string,
+    query?: Record<string, string | number | boolean | string[] | undefined>,
+  ): string {
+    if (!query) return `${baseUrl}${path}`;
+    const sp = new URLSearchParams();
+    for (const [k, v] of Object.entries(query)) {
+      if (v === undefined) continue;
+      if (Array.isArray(v)) {
+        for (const item of v) sp.append(k, item);
+      } else {
+        sp.append(k, String(v));
+      }
+    }
+    const qs = sp.toString();
+    return qs ? `${baseUrl}${path}?${qs}` : `${baseUrl}${path}`;
+  }
+
+  private combineSignals(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    return signal ? AbortSignal.any([signal, timeout]) : timeout;
+  }
+
+  private async requestJson<T>(
+    method: string,
+    path: string,
+    opts: {
+      compute: boolean;
+      query?: Record<string, string | number | boolean | string[] | undefined>;
+      body?: unknown;
+      idempotencyKey?: string;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<T> {
+    const cfg = await this.getConfig();
+    const url = this.buildUrl(cfg.baseUrl, path, opts.query);
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${cfg.token}`,
+      Accept: "application/json",
+    };
+    if (opts.compute && cfg.project) {
+      headers["X-Breadboard-Project"] = cfg.project;
+    }
+    if (opts.idempotencyKey) {
+      headers["Idempotency-Key"] = opts.idempotencyKey;
+    }
+    let payload: string | undefined;
+    if (opts.body !== undefined) {
+      payload = JSON.stringify(opts.body);
+      headers["Content-Type"] = "application/json";
+    }
+
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      const res = await this.fetchImpl(url, {
+        method,
+        headers,
+        body: payload,
+        signal: this.combineSignals(opts.timeoutMs ?? this.timeoutMs, opts.signal),
+      });
+      if (res.ok) {
+        if (res.status === 204) return undefined as T;
+        return (await res.json()) as T;
+      }
+      const err = await parseAPIError(res, opts.idempotencyKey);
+      if (err.isRetryable && attempt < this.maxRetries) {
+        const delay = Math.min(err.retryAfterMs ?? 0, MAX_RETRY_WAIT_MS);
+        await sleep(delay, opts.signal);
+        continue;
+      }
+      throw err;
+    }
+    throw new Error("unreachable retry exhaustion");
+  }
+
+  // ── Compute (/compute/*) — 16 operations ──────────────────────────────────
+
+  computeHealth(signal?: AbortSignal): Promise<ComputeHealthResponse> {
+    return this.requestJson("GET", "/compute/healthz", { compute: true, signal });
+  }
+
+  createSandbox(
+    req: CreateSandboxRequest,
+    opts?: { idempotencyKey?: string; signal?: AbortSignal },
+  ): Promise<SandboxResponse> {
+    const idempotencyKey = validateIdempotencyKey(opts?.idempotencyKey);
+    return this.requestJson("POST", "/compute/v1/sandboxes", {
+      compute: true,
+      body: req,
+      idempotencyKey,
+      signal: opts?.signal,
+    });
+  }
+
+  getSandboxByCreateKey(key: string, signal?: AbortSignal): Promise<SandboxResponse> {
+    return this.requestJson("GET", "/compute/v1/sandboxes/by-create-key", {
+      compute: true,
+      query: { key },
+      signal,
+    });
+  }
+
+  listSandboxes(
+    params?: {
+      limit?: number;
+      cursor?: string;
+      state?: string[];
+      runtime?: SandboxRuntime;
+    },
+    signal?: AbortSignal,
+  ): Promise<SandboxListResponse> {
+    return this.requestJson("GET", "/compute/v1/sandboxes", {
+      compute: true,
+      query: params,
+      signal,
+    });
+  }
+
+  getSandbox(sandboxId: string, signal?: AbortSignal): Promise<SandboxResponse> {
+    return this.requestJson("GET", `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}`, {
+      compute: true,
+      signal,
+    });
+  }
+
+  waitSandbox(
+    sandboxId: string,
+    whileState: string,
+    waitS = 25,
+    signal?: AbortSignal,
+  ): Promise<SandboxResponse> {
+    return this.requestJson("GET", `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/wait`, {
+      compute: true,
+      query: { while_state: whileState, wait_s: waitS },
+      timeoutMs: Math.max(this.timeoutMs, (waitS + 15) * 1000),
+      signal,
+    });
+  }
+
+  getSandboxGPUStatus(sandboxId: string, signal?: AbortSignal): Promise<SandboxGPUStatus> {
+    return this.requestJson("GET", `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/gpu`, {
+      compute: true,
+      signal,
+    });
+  }
+
+  getSandboxEvents(
+    sandboxId: string,
+    params?: { afterSeq?: number; waitS?: number },
+    signal?: AbortSignal,
+  ): Promise<SandboxLifecycleEventsResponse> {
+    const waitS = params?.waitS ?? 0;
+    return this.requestJson("GET", `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/events`, {
+      compute: true,
+      query: { after_seq: params?.afterSeq ?? 0, wait_s: waitS },
+      timeoutMs: Math.max(this.timeoutMs, (waitS + 15) * 1000),
+      signal,
+    });
+  }
+
+  setSandboxNetwork(
+    sandboxId: string,
+    req: SandboxNetworkRequest,
+    waitS = 0,
+    signal?: AbortSignal,
+  ): Promise<SandboxNetworkResponse> {
+    return this.requestJson("POST", `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/network`, {
+      compute: true,
+      query: { wait_s: waitS },
+      body: req,
+      timeoutMs: Math.max(this.timeoutMs, (waitS + 15) * 1000),
+      signal,
+    });
+  }
+
+  stopSandbox(sandboxId: string, signal?: AbortSignal): Promise<SandboxStopResponse> {
+    return this.requestJson("POST", `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/stop`, {
+      compute: true,
+      body: {},
+      signal,
+    });
+  }
+
+  execSandbox(
+    sandboxId: string,
+    req: ExecSandboxRequest,
+    opts?: { idempotencyKey?: string; signal?: AbortSignal },
+  ): Promise<ExecCreatedResponse> {
+    const idempotencyKey = validateIdempotencyKey(opts?.idempotencyKey);
+    return this.requestJson("POST", `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/exec`, {
+      compute: true,
+      body: req,
+      idempotencyKey,
+      signal: opts?.signal,
+    });
+  }
+
+  getExec(execId: string, waitS = 0, signal?: AbortSignal): Promise<ExecResponse> {
+    return this.requestJson("GET", `/compute/v1/execs/${encodeURIComponent(execId)}`, {
+      compute: true,
+      query: { wait_s: waitS },
+      timeoutMs: Math.max(this.timeoutMs, (waitS + 15) * 1000),
+      signal,
+    });
+  }
+
+  getExecOutput(
+    execId: string,
+    params?: { stdoutSince?: number; stderrSince?: number; waitS?: number },
+    signal?: AbortSignal,
+  ): Promise<ExecOutputResponse> {
+    const waitS = params?.waitS ?? 0;
+    return this.requestJson("GET", `/compute/v1/execs/${encodeURIComponent(execId)}/output`, {
+      compute: true,
+      query: {
+        stdout_since: params?.stdoutSince ?? 0,
+        stderr_since: params?.stderrSince ?? 0,
+        wait_s: waitS,
+      },
+      timeoutMs: Math.max(this.timeoutMs, (waitS + 15) * 1000),
+      signal,
+    });
+  }
+
+  createSandboxDirectFileTransfer(
+    sandboxId: string,
+    req: DirectFileTransferRequest,
+    signal?: AbortSignal,
+  ): Promise<DirectFileTransferResponse> {
+    return this.requestJson(
+      "POST",
+      `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/files/direct-transfer`,
+      {
+        compute: true,
+        body: req,
+        signal,
+      },
+    );
+  }
+
+  private async tryDirectFileTransfer(
+    sandboxId: string,
+    req: DirectFileTransferRequest,
+    baseUrl: string,
+    signal?: AbortSignal,
+  ): Promise<{ url: string; token: string } | null> {
+    let ticket: DirectFileTransferResponse;
+    try {
+      ticket = await this.createSandboxDirectFileTransfer(sandboxId, req, signal);
+    } catch (err: unknown) {
+      if (
+        err instanceof RsiboxAPIError &&
+        (err.status === 404 || err.status === 405 || err.status === 501)
+      ) {
+        return null;
+      }
+      throw err;
+    }
+
+    if (!ticket.available || !ticket.url || !ticket.token) {
+      return null;
+    }
+    if (!isValidToken(ticket.token)) {
+      return null;
+    }
+    if (ticket.method && ticket.method.toUpperCase() !== req.op.toUpperCase()) {
+      return null;
+    }
+    const validUrl = validateDirectTransferUrl(ticket.url, baseUrl);
+    if (!validUrl) {
+      return null;
+    }
+    return { url: validUrl, token: ticket.token };
+  }
+
+  async uploadFile(
+    sandboxId: string,
+    guestPath: string,
+    data: Uint8Array | ArrayBuffer,
+    opts?: { mode?: number; filename?: string; signal?: AbortSignal },
+  ): Promise<FilePutResponse> {
+    const cfg = await this.getConfig();
+    const path = normalizeGuestPath(guestPath);
+    if (opts?.mode !== undefined) {
+      if (!Number.isInteger(opts.mode) || opts.mode < 0 || opts.mode > 0o777) {
+        throw new Error("file mode must be an integer between 0 and 0o777");
+      }
+    }
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const digest = await sha256Hex(bytes);
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+
+    const directReq: DirectFileTransferRequest =
+      opts?.mode !== undefined ? { op: "put", path, mode: opts.mode } : { op: "put", path };
+    const direct = await this.tryDirectFileTransfer(sandboxId, directReq, cfg.baseUrl, opts?.signal);
+    if (direct) {
+      // Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
+      const res = await this.fetchImpl(direct.url, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${direct.token}`,
+          Accept: "application/json",
+          "Content-Type": "application/octet-stream",
+          "X-BB-File-Size": String(bytes.byteLength),
+          "X-BB-File-SHA256": digest,
+        },
+        body: copy,
+        redirect: "error",
+        signal: opts?.signal,
+      });
+      if (!res.ok) throw await parseAPIError(res);
+      const receipt = (await res.json()) as FilePutResponse;
+      if (receipt.size !== bytes.byteLength || receipt.sha256.toLowerCase() !== digest) {
+        throw new Error(
+          "upload receipt does not match source size and SHA-256; reconcile destination before retrying",
+        );
+      }
+      return receipt;
+    }
+
+    const form = new FormData();
+    const partName = opts?.filename ?? path.split("/").pop() ?? "file";
+    form.append("file", new Blob([copy], { type: "application/octet-stream" }), partName);
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${cfg.token}`,
+      Accept: "application/json",
+      "X-BB-File-Path": path,
+      "X-BB-File-Size": String(bytes.byteLength),
+      "X-BB-File-SHA256": digest,
+    };
+    if (cfg.project) headers["X-Breadboard-Project"] = cfg.project;
+    if (opts?.mode !== undefined) {
+      headers["X-BB-File-Mode"] = String(opts.mode);
+    }
+
+    const res = await this.fetchImpl(
+      `${cfg.baseUrl}/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/files`,
+      {
+        method: "POST",
+        headers,
+        body: form,
+        signal: opts?.signal,
+      },
+    );
+    if (!res.ok) throw await parseAPIError(res);
+    const receipt = (await res.json()) as FilePutResponse;
+    if (receipt.size !== bytes.byteLength || receipt.sha256.toLowerCase() !== digest) {
+      throw new Error(
+        "upload receipt does not match source size and SHA-256; reconcile destination before retrying",
+      );
+    }
+    return receipt;
+  }
+
+  async downloadFile(
+    sandboxId: string,
+    guestPath: string,
+    opts?: { onChunk?: (chunk: Uint8Array) => void | Promise<void>; signal?: AbortSignal },
+  ): Promise<DownloadFileResult> {
+    const cfg = await this.getConfig();
+    const path = normalizeGuestPath(guestPath);
+
+    let res: Response;
+    const direct = await this.tryDirectFileTransfer(
+      sandboxId,
+      { op: "get", path },
+      cfg.baseUrl,
+      opts?.signal,
+    );
+    if (direct) {
+      // Never send RSIBox API key or X-Breadboard-Project to the direct node URL.
+      res = await this.fetchImpl(direct.url, {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${direct.token}`,
+          Accept: "multipart/mixed",
+        },
+        redirect: "error",
+        signal: opts?.signal,
+      });
+    } else {
+      const url = this.buildUrl(
+        cfg.baseUrl,
+        `/compute/v1/sandboxes/${encodeURIComponent(sandboxId)}/files`,
+        { path },
+      );
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${cfg.token}`,
+        Accept: "multipart/mixed",
+      };
+      if (cfg.project) headers["X-Breadboard-Project"] = cfg.project;
+
+      res = await this.fetchImpl(url, { method: "GET", headers, signal: opts?.signal });
+    }
+    if (!res.ok) throw await parseAPIError(res);
+    const boundary = parseBoundary(res.headers.get("content-type") ?? "");
+    if (!res.body) throw new Error("download response has no body stream");
+    return parseMultipartDownload(res.body, boundary, opts?.onChunk);
+  }
+
+  // ── Discovery (/v1/*) — 6 operations ──────────────────────────────────────
+
+  getMe(signal?: AbortSignal): Promise<MeResponse> {
+    return this.requestJson("GET", "/v1/me", { compute: false, signal });
+  }
+
+  listProjects(signal?: AbortSignal): Promise<ProjectListResponse> {
+    return this.requestJson("GET", "/v1/projects", { compute: false, signal });
+  }
+
+  getProjectOffers(slug: string, signal?: AbortSignal): Promise<ProjectOffersResponse> {
+    return this.requestJson("GET", `/v1/projects/${encodeURIComponent(slug)}/offers`, {
+      compute: false,
+      signal,
+    });
+  }
+
+  listPrices(project?: string, signal?: AbortSignal): Promise<PriceListResponse> {
+    return this.requestJson("GET", "/v1/prices", {
+      compute: false,
+      query: { project },
+      signal,
+    });
+  }
+
+  listHardware(project?: string, signal?: AbortSignal): Promise<HardwareListResponse> {
+    return this.requestJson("GET", "/v1/hardware", {
+      compute: false,
+      query: { project },
+      signal,
+    });
+  }
+
+  getCredits(signal?: AbortSignal): Promise<CreditsResponse> {
+    return this.requestJson("GET", "/v1/credits", { compute: false, signal });
+  }
+
+  // ── BYO Nodes (/v1/nodes*) — 4 operations ─────────────────────────────────
+
+  createNodeEnrollTicket(
+    req: CreateNodeEnrollTicketRequest,
+    signal?: AbortSignal,
+  ): Promise<NodeEnrollTicketResponse> {
+    return this.requestJson("POST", "/v1/nodes/enroll-ticket", {
+      compute: false,
+      body: req,
+      signal,
+    });
+  }
+
+  listEnrolledNodes(
+    params?: { org?: string; project?: string },
+    signal?: AbortSignal,
+  ): Promise<EnrolledNodeListResponse> {
+    return this.requestJson("GET", "/v1/nodes", {
+      compute: false,
+      query: params,
+      signal,
+    });
+  }
+
+  setNodeProjects(
+    node: string,
+    projects: string[],
+    org?: string,
+    signal?: AbortSignal,
+  ): Promise<SetNodeProjectsResponse> {
+    return this.requestJson("PUT", `/v1/nodes/${encodeURIComponent(node)}/projects`, {
+      compute: false,
+      query: { org },
+      body: { projects },
+      signal,
+    });
+  }
+
+  unenrollNode(node: string, org?: string, signal?: AbortSignal): Promise<UnenrollNodeResponse> {
+    return this.requestJson("DELETE", `/v1/nodes/${encodeURIComponent(node)}`, {
+      compute: false,
+      query: { org },
+      signal,
+    });
+  }
+
+  // ── High-level helpers ────────────────────────────────────────────────────
+
+  async waitUntilRunning(
+    sandboxId: string,
+    opts?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<SandboxResponse> {
+    const deadline = Date.now() + (opts?.timeoutMs ?? 300_000);
+    let sandbox = await this.getSandbox(sandboxId, opts?.signal);
+    while (true) {
+      if (sandbox.state === "running") return sandbox;
+      if (TERMINAL_SANDBOX_STATES.has(sandbox.state)) {
+        const detail = [sandbox.state_reason_code, sandbox.state_reason].filter(Boolean).join(" ");
+        throw new Error(
+          `sandbox ${sandboxId} entered terminal state "${sandbox.state}"${detail ? `: ${detail}` : ""}`,
+        );
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new Error(
+          `sandbox ${sandboxId} did not reach running within ${opts?.timeoutMs ?? 300_000}ms (last state: ${sandbox.state})`,
+        );
+      }
+      sandbox = await this.waitSandbox(
+        sandboxId,
+        sandbox.state,
+        Math.min(25, Math.max(0.1, remainingMs / 1000)),
+        opts?.signal,
+      );
+    }
+  }
+
+  async runCommand(
+    sandboxId: string,
+    req: ExecSandboxRequest,
+    opts?: {
+      onStdout?: (chunk: string) => void;
+      onStderr?: (chunk: string) => void;
+      idempotencyKey?: string;
+      signal?: AbortSignal;
+    },
+  ): Promise<RunCommandResult> {
+    const created = await this.execSandbox(sandboxId, req, {
+      idempotencyKey: opts?.idempotencyKey,
+      signal: opts?.signal,
+    });
+    const execId = created.exec_id;
+    const stdoutParts: string[] = [];
+    const stderrParts: string[] = [];
+    let stdoutSince = 0;
+    let stderrSince = 0;
+    const deadline = req.timeout_s ? Date.now() + (req.timeout_s + 30) * 1000 : undefined;
+
+    while (true) {
+      let waitS = 25;
+      if (deadline !== undefined) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          throw new ExecWaitTimeout(`exec ${execId} did not finish within ${req.timeout_s}s`);
+        }
+        waitS = Math.min(25, Math.max(0.1, remainingMs / 1000));
+      }
+
+      const began = Date.now();
+      const page = await this.getExecOutput(
+        execId,
+        { stdoutSince, stderrSince, waitS },
+        opts?.signal,
+      );
+      if (page.exec.exec_id !== execId) {
+        throw new Error("server returned output for a different execution");
+      }
+      if (page.output_complete && !TERMINAL_EXEC_STATES.has(page.exec.state)) {
+        throw new Error("server marked a non-terminal execution's output complete");
+      }
+      if (
+        page.stdout.next_since < stdoutSince ||
+        (page.stdout.segments.length > 0 && page.stdout.next_since === stdoutSince)
+      ) {
+        throw new Error("stdout log cursor did not advance");
+      }
+      if (
+        page.stderr.next_since < stderrSince ||
+        (page.stderr.segments.length > 0 && page.stderr.next_since === stderrSince)
+      ) {
+        throw new Error("stderr log cursor did not advance");
+      }
+
+      for (const seg of page.stdout.segments) {
+        stdoutParts.push(seg.data);
+        opts?.onStdout?.(seg.data);
+      }
+      for (const seg of page.stderr.segments) {
+        stderrParts.push(seg.data);
+        opts?.onStderr?.(seg.data);
+      }
+      stdoutSince = page.stdout.next_since;
+      stderrSince = page.stderr.next_since;
+
+      if (page.output_complete) {
+        return {
+          execId: page.exec.exec_id,
+          runId: page.exec.run_id,
+          state: page.exec.state,
+          exitCode: page.exec.exit_code,
+          oomKilled: page.exec.oom_killed,
+          stdout: stdoutParts.join(""),
+          stderr: stderrParts.join(""),
+        };
+      }
+      if (
+        page.stdout.segments.length === 0 &&
+        page.stderr.segments.length === 0 &&
+        Date.now() - began < (waitS * 1000) / 2
+      ) {
+        await sleep(500, opts?.signal);
+      }
+    }
+  }
+
+  async packageSet(
+    sandboxId: string,
+    preset: string,
+    opts?: {
+      timeoutS?: number;
+      onStdout?: (chunk: string) => void;
+      onStderr?: (chunk: string) => void;
+      signal?: AbortSignal;
+    },
+  ): Promise<RunCommandResult> {
+    const box = await this.getSandbox(sandboxId, opts?.signal);
+    if (box.state !== "running" || box.spec.runtime !== "sandbox-vm") {
+      throw new Error("packageSet requires a running sandbox-vm");
+    }
+    const arch = (box.hardware?.cpu?.arch ?? "").toLowerCase();
+    const required = arch === "arm64" || arch === "aarch64" ? ARCH_ARM_HOSTS : ARCH_X86_HOSTS;
+    const origNetwork = box.network;
+    const origHosts = [...(box.allowed_hosts ?? [])];
+    const alreadyOk =
+      origNetwork === "gateway" &&
+      (origHosts.length === 0 ||
+        origHosts.includes("*") ||
+        required.every((h) => origHosts.includes(h)));
+
+    const execReq: ExecSandboxRequest = {
+      cmd: ["bb-guest-agent", "package-set", preset],
+      user: "root",
+      timeout_s: opts?.timeoutS ?? 1800,
+    };
+
+    if (alreadyOk) {
+      return this.runCommand(sandboxId, execReq, opts);
+    }
+
+    const applyNetwork = async (network: SandboxNetworkMode, allowedHosts: string[]) => {
+      const applied = await this.setSandboxNetwork(
+        sandboxId,
+        { network, allowed_hosts: allowedHosts },
+        25,
+        opts?.signal,
+      );
+      if (
+        applied.network !== network ||
+        JSON.stringify(applied.allowed_hosts) !== JSON.stringify(allowedHosts)
+      ) {
+        throw new Error("sandbox has not confirmed the requested network policy");
+      }
+    };
+
+    const tempHosts = Array.from(new Set([...origHosts, ...required]));
+    await applyNetwork("gateway", tempHosts);
+    try {
+      return await this.runCommand(sandboxId, execReq, opts);
+    } finally {
+      await applyNetwork(origNetwork, origNetwork === "gateway" ? origHosts : []);
+    }
+  }
+}
+
+export { RsiboxAPIError, ExecWaitTimeout };

@@ -1,0 +1,73 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rsibox"
+version = "1.4.0"
+description = "Official RSIBox CLI and zero-dependency Python SDK for cloud GPU sandboxes"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["rsibox", "gpu", "sandbox", "cli", "sdk"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+
+[project.urls]
+Homepage = "https://rsibox.ai"
+Documentation = "https://rsibox.ai"
+Contact = "https://bakeai.inc/contact/"
+
+[project.optional-dependencies]
+harbor = [
+    "harbor==0.27.0; python_version >= '3.12'",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.11",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["rsibox"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "rsibox/**",
+    "tests/**",
+    "hatch_build.py",
+    "pyproject.toml",
+    "README.md",
+]
+exclude = [
+    ".rsibox-go-build",
+    ".pytest_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+]
+
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

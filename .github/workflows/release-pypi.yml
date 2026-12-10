@@ -1,0 +1,213 @@
+name: Release PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish built wheels and sdist to PyPI via OIDC Trusted Publishing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-boundary:
+    name: Public boundary & secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check public boundary
+        run: bash scripts/check-public-boundary.sh
+      - name: Run gitleaks secret scan
+        run: |
+          GITLEAKS_VERSION=8.24.2
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz -C /usr/local/bin gitleaks
+          gitleaks git --redact --verbose --config .gitleaks.toml .
+
+  build-wheels:
+    name: Build & test wheel (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            native_smoke: true
+          - name: linux-arm64
+            os: ubuntu-latest
+            goos: linux
+            goarch: arm64
+            native_smoke: false
+          - name: macos-universal2
+            os: macos-15
+            goos: darwin
+            goarch: universal2
+            native_smoke: true
+          - name: windows-amd64
+            os: windows-latest
+            goos: windows
+            goarch: amd64
+            native_smoke: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python build backend
+        run: python -m pip install --upgrade pip build hatchling
+
+      - name: Extract package version
+        id: meta
+        shell: bash
+        run: |
+          PKG_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' python/pyproject.toml | head -n1)"
+          echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF#refs/tags/v}"
+            if [[ "${TAG_VERSION}" != "${PKG_VERSION}" ]]; then
+              echo "Tag v${TAG_VERSION} does not match python/pyproject.toml version ${PKG_VERSION}" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Build macOS universal2 Go CLI binary
+        if: matrix.name == 'macos-universal2'
+        shell: bash
+        run: |
+          mkdir -p "${RUNNER_TEMP}/prebuilt"
+          LDFLAGS="-s -w -X main.version=${{ steps.meta.outputs.version }}"
+          (cd cli && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="$LDFLAGS" -o "${RUNNER_TEMP}/prebuilt/rsibox-arm64" .)
+          (cd cli && CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS" -o "${RUNNER_TEMP}/prebuilt/rsibox-amd64" .)
+          lipo -create -output "${RUNNER_TEMP}/prebuilt/rsibox" \
+            "${RUNNER_TEMP}/prebuilt/rsibox-arm64" \
+            "${RUNNER_TEMP}/prebuilt/rsibox-amd64"
+          chmod +x "${RUNNER_TEMP}/prebuilt/rsibox"
+          lipo -info "${RUNNER_TEMP}/prebuilt/rsibox"
+          echo "BB_PREBUILT_CLI=${RUNNER_TEMP}/prebuilt/rsibox" >> "$GITHUB_ENV"
+
+      - name: Build platform wheel
+        shell: bash
+        env:
+          BB_GOOS: ${{ matrix.goos }}
+          BB_GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p dist
+          python -m build --wheel --no-isolation --outdir dist python
+          ls -lh dist/
+
+      - name: Verify wheel archive entries
+        shell: bash
+        env:
+          TARGET_OS: ${{ matrix.goos }}
+        run: |
+          python - <<'PY'
+          import glob, os, zipfile
+          wheels = glob.glob("dist/rsibox-*.whl")
+          assert len(wheels) == 1, f"expected 1 wheel, got {wheels}"
+          target_os = os.environ["TARGET_OS"]
+          expected = ("rsibox.exe", "rsi.cmd") if target_os == "windows" else ("rsibox", "rsi")
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          for script in expected:
+              assert any(n.endswith(f".data/scripts/{script}") for n in names), f"missing {script} in {names}"
+          assert "rsibox/__init__.py" in names, "missing rsibox/__init__.py"
+          print(f"Verified {wheels[0]} ({len(names)} entries)")
+          PY
+
+      - name: Smoke-test installed wheel (Unix)
+        if: matrix.native_smoke && matrix.goos != 'windows'
+        shell: bash
+        run: |
+          VENV="${RUNNER_TEMP}/smoke-venv"
+          python -m venv "$VENV"
+          "$VENV/bin/pip" install --no-deps dist/rsibox-*.whl
+          test "$("$VENV/bin/rsibox" version)" = "${{ steps.meta.outputs.version }}"
+          test "$("$VENV/bin/rsi" --version)" = "${{ steps.meta.outputs.version }}"
+          (
+            cd "${RUNNER_TEMP}"
+            "$VENV/bin/python" -I -c "import rsibox; assert rsibox.__version__ == '${{ steps.meta.outputs.version }}', rsibox.__version__"
+          )
+
+      - name: Smoke-test installed wheel (Windows)
+        if: matrix.native_smoke && matrix.goos == 'windows'
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "smoke-venv"
+          python -m venv $venv
+          $wheel = (Get-ChildItem dist\rsibox-*.whl | Select-Object -First 1).FullName
+          & "$venv\Scripts\pip.exe" install --no-deps $wheel
+          $v1 = (& "$venv\Scripts\rsibox.exe" version).Trim()
+          $v2 = (& "$venv\Scripts\rsi.cmd" --version).Trim()
+          if ($v1 -ne "${{ steps.meta.outputs.version }}") { throw "rsibox.exe version=$v1" }
+          if ($v2 -ne "${{ steps.meta.outputs.version }}") { throw "rsi.cmd --version=$v2" }
+          Push-Location $env:RUNNER_TEMP
+          try {
+            & "$venv\Scripts\python.exe" -I -c "import rsibox; assert rsibox.__version__ == '${{ steps.meta.outputs.version }}', rsibox.__version__"
+          } finally {
+            Pop-Location
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-sdist:
+    name: Build sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build source distribution
+        run: |
+          python -m pip install --upgrade pip build hatchling
+          mkdir -p dist
+          python -m build --sdist --no-isolation --outdir dist python
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI
+    needs: [verify-boundary, build-wheels, build-sdist]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/rsibox
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: List release artifacts
+        run: ls -lh dist/
+      - name: Publish to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
