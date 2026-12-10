@@ -71,23 +71,19 @@ func boxCommand(a *app) *cobra.Command {
 
 func boxCreateCmd(a *app) *cobra.Command {
 	var (
-		name            string
-		accelerator     string
-		cores           int
-		memorySpec      string
-		memoryMB        int64
-		memoryLimitMB   int64
-		diskSpec        string
-		diskMB          int64
-		life            string
-		network         string
-		allowHosts      []string
-		ingressPorts    []int
-		ingressCIDRs    []string
-		hardwareProfile string
-		idempotencyKey  string
-		noWait          bool
-		asJSON          bool
+		name           string
+		accelerator    string
+		cores          int
+		memorySpec     string
+		diskSpec       string
+		life           string
+		network        string
+		allowHosts     []string
+		ingressPorts   []int
+		ingressCIDRs   []string
+		idempotencyKey string
+		noWait         bool
+		asJSON         bool
 	)
 	cmd := &cobra.Command{
 		Use:   "create",
@@ -113,42 +109,24 @@ func boxCreateCmd(a *app) *cobra.Command {
 				cpu.Vcpus = &cores
 				hasCPU = true
 			}
-			if memorySpec != "" {
+			if cmd.Flags().Changed("memory") {
 				m, err := parseSizeMiB(memorySpec)
 				if err != nil {
 					return fmt.Errorf("--memory: %w", err)
 				}
 				cpu.MemoryMb = &m
 				hasCPU = true
-			} else if cmd.Flags().Changed("memory-mb") {
-				if memoryMB < 1 {
-					return errors.New("--memory-mb must be positive")
-				}
-				cpu.MemoryMb = &memoryMB
-				hasCPU = true
-			}
-			if cmd.Flags().Changed("memory-limit-mb") {
-				if memoryLimitMB < 1 {
-					return errors.New("--memory-limit-mb must be positive")
-				}
-				cpu.MemoryLimitMb = &memoryLimitMB
-				hasCPU = true
 			}
 			if hasCPU {
 				spec.Cpu = &cpu
 			}
 
-			if diskSpec != "" {
+			if cmd.Flags().Changed("disk") {
 				d, err := parseSizeMiB(diskSpec)
 				if err != nil {
 					return fmt.Errorf("--disk: %w", err)
 				}
 				spec.DiskMb = &d
-			} else if cmd.Flags().Changed("disk-mb") {
-				if diskMB < 1 {
-					return errors.New("--disk-mb must be positive")
-				}
-				spec.DiskMb = &diskMB
 			}
 
 			if life != "" {
@@ -183,9 +161,6 @@ func boxCreateCmd(a *app) *cobra.Command {
 			}
 			if len(allowHosts) > 0 {
 				spec.AllowedHosts = &allowHosts
-			}
-			if hardwareProfile != "" {
-				spec.Hardware = &gen.HardwareRequest{Profile: &hardwareProfile}
 			}
 
 			req := gen.CreateSandboxRequest{Spec: spec}
@@ -223,20 +198,34 @@ func boxCreateCmd(a *app) *cobra.Command {
 	fs.StringVar(&accelerator, "accelerator", "", "GPU spec: MODEL[:COUNT] or class=cuda|rocm|xpu|mps[:COUNT]")
 	fs.IntVar(&cores, "cores", 0, "Number of vCPUs")
 	fs.StringVar(&memorySpec, "memory", "", "Memory capacity (e.g. 8GiB, 4096MiB)")
-	fs.Int64Var(&memoryMB, "memory-mb", 0, "Memory capacity in MiB")
-	fs.Int64Var(&memoryLimitMB, "memory-limit-mb", 0, "Memory cgroup ceiling in MiB")
 	fs.StringVar(&diskSpec, "disk", "", "Disk capacity (e.g. 50GiB, 100GB)")
-	fs.Int64Var(&diskMB, "disk-mb", 0, "Disk capacity in MiB")
 	fs.StringVar(&life, "life", "", "Sandbox lifetime from first running state (e.g. 30m, 2h, 24h)")
 	fs.StringVar(&network, "network", "", "Network mode: gateway or none")
 	fs.StringArrayVar(&allowHosts, "allow-host", nil, "Allowed egress hostname pattern (repeatable)")
 	fs.IntSliceVar(&ingressPorts, "ingress-port", nil, "Guest loopback TCP port exposed via TLS tunnel (repeatable)")
 	fs.StringArrayVar(&ingressCIDRs, "ingress-allow-cidr", nil, "IPv4 CIDR allowed to access ingress ports (repeatable)")
-	fs.StringVar(&hardwareProfile, "hardware-profile", "", "Exact hardware profile hash from /v1/hardware")
 	fs.StringVar(&idempotencyKey, "idempotency-key", "", "Idempotency-Key for safe retries")
 	fs.BoolVar(&noWait, "no-wait", false, "Return immediately after create without waiting for running state")
 	fs.BoolVar(&asJSON, "json", false, "Output sandbox record as JSON")
 	return cmd
+}
+
+func formatAccelerator(acc *gen.AcceleratorRequest) string {
+	if acc == nil {
+		return ""
+	}
+	cnt := 1
+	if acc.Count != nil {
+		cnt = *acc.Count
+	}
+	label := derefStr(acc.Model)
+	if label == "" && acc.Class != nil {
+		label = "class=" + string(*acc.Class)
+	}
+	if label == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d", label, cnt)
 }
 
 func boxListCmd(a *app) *cobra.Command {
@@ -267,27 +256,13 @@ func boxListCmd(a *app) *cobra.Command {
 			}
 			rows := make([][]string, 0, len(res.Items))
 			for _, b := range res.Items {
-				acc := "-"
-				if b.Spec.Accelerator != nil {
-					cnt := 1
-					if b.Spec.Accelerator.Count != nil {
-						cnt = *b.Spec.Accelerator.Count
-					}
-					label := derefStr(b.Spec.Accelerator.Model)
-					if label == "" && b.Spec.Accelerator.Class != nil {
-						label = "class=" + string(*b.Spec.Accelerator.Class)
-					}
-					if label != "" {
-						acc = fmt.Sprintf("%s:%d", label, cnt)
-					}
-				}
 				rows = append(rows, []string{
 					b.Id,
 					dash(b.Name),
 					b.State,
 					string(b.Network),
 					dash(derefStr(b.Region)),
-					acc,
+					dash(formatAccelerator(b.Spec.Accelerator)),
 				})
 			}
 			return writeTable(cmd.OutOrStdout(), []string{"ID", "NAME", "STATE", "NETWORK", "REGION", "ACCELERATOR"}, rows)
@@ -303,7 +278,7 @@ func boxGetCmd(a *app) *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "get <BOX>",
-		Short: "Fetch full sandbox record as JSON",
+		Short: "Show details for a sandbox",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := a.client()
@@ -314,11 +289,85 @@ func boxGetCmd(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return writeJSON(cmd.OutOrStdout(), box)
+			if asJSON {
+				return writeJSON(cmd.OutOrStdout(), box)
+			}
+			return printSandboxSummary(cmd.OutOrStdout(), box)
 		},
 	}
-	cmd.Flags().BoolVar(&asJSON, "json", true, "Output sandbox record as JSON")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output sandbox record as JSON")
 	return cmd
+}
+
+func printSandboxSummary(w io.Writer, box gen.SandboxResponse) error {
+	state := box.State
+	if code, reason := derefStr(box.StateReasonCode), derefStr(box.StateReason); code != "" || reason != "" {
+		detail := reason
+		if code != "" && reason != "" {
+			detail = code + ": " + reason
+		} else if code != "" {
+			detail = code
+		}
+		state = fmt.Sprintf("%s (%s)", state, detail)
+	}
+
+	var resParts []string
+	if box.Spec.Cpu.Vcpus != nil && *box.Spec.Cpu.Vcpus > 0 {
+		resParts = append(resParts, fmt.Sprintf("%d vCPUs", *box.Spec.Cpu.Vcpus))
+	}
+	if box.Spec.Cpu.MemoryMb != nil && *box.Spec.Cpu.MemoryMb > 0 {
+		resParts = append(resParts, formatMiB(*box.Spec.Cpu.MemoryMb)+" memory")
+	}
+	if box.Spec.DiskMb > 0 {
+		resParts = append(resParts, formatMiB(box.Spec.DiskMb)+" disk")
+	}
+	if acc := formatAccelerator(box.Spec.Accelerator); acc != "" {
+		resParts = append(resParts, acc)
+	}
+	resources := "-"
+	if len(resParts) > 0 {
+		resources = strings.Join(resParts, ", ")
+	}
+
+	network := string(box.Network)
+	if box.Network == gen.Gateway && len(box.AllowedHosts) > 0 {
+		network = fmt.Sprintf("%s (allowed: %s)", network, strings.Join(box.AllowedHosts, ", "))
+	}
+
+	pairs := [][2]string{
+		{"ID", box.Id},
+		{"Name", dash(box.Name)},
+		{"State", state},
+		{"Region", dash(derefStr(box.Region))},
+	}
+	if box.Hardware != nil && derefStr(box.Hardware.Profile) != "" {
+		pairs = append(pairs, [2]string{"Profile", derefStr(box.Hardware.Profile)})
+	}
+	pairs = append(pairs,
+		[2]string{"Resources", resources},
+		[2]string{"Network", network},
+	)
+	if box.Tunnels != nil && len(*box.Tunnels) > 0 {
+		tunnels := make([]string, 0, len(*box.Tunnels))
+		for _, t := range *box.Tunnels {
+			if t.TlsPort != 0 && t.TlsPort != 443 {
+				tunnels = append(tunnels, fmt.Sprintf("%d -> https://%s:%d", t.Port, t.Host, t.TlsPort))
+			} else {
+				tunnels = append(tunnels, fmt.Sprintf("%d -> https://%s", t.Port, t.Host))
+			}
+		}
+		pairs = append(pairs, [2]string{"Tunnels", strings.Join(tunnels, ", ")})
+	}
+	if box.CreatedMs > 0 {
+		pairs = append(pairs, [2]string{"Created", time.UnixMilli(box.CreatedMs).UTC().Format(time.RFC3339)})
+	}
+	if box.Spec.ExpiresMs != nil && *box.Spec.ExpiresMs > 0 {
+		pairs = append(pairs, [2]string{"Expires", time.UnixMilli(*box.Spec.ExpiresMs).UTC().Format(time.RFC3339)})
+	}
+	if box.TerminatedMs != nil && *box.TerminatedMs > 0 {
+		pairs = append(pairs, [2]string{"Terminated", time.UnixMilli(*box.TerminatedMs).UTC().Format(time.RFC3339)})
+	}
+	return writeKeyValues(w, pairs)
 }
 
 func boxGPUCmd(a *app) *cobra.Command {
@@ -402,7 +451,7 @@ func boxExecCmd(a *app) *cobra.Command {
 	var (
 		detach         bool
 		cwd            string
-		timeoutS       int
+		timeoutSpec    string
 		envPairs       []string
 		user           string
 		idempotencyKey string
@@ -420,8 +469,9 @@ func boxExecCmd(a *app) *cobra.Command {
 				req.Cwd = &cwd
 			}
 			if cmd.Flags().Changed("timeout") {
-				if timeoutS < 1 {
-					return errors.New("--timeout must be positive")
+				timeoutS, err := parseTimeoutSeconds(timeoutSpec)
+				if err != nil {
+					return fmt.Errorf("--timeout: %w", err)
 				}
 				req.TimeoutS = &timeoutS
 			}
@@ -505,7 +555,7 @@ func boxExecCmd(a *app) *cobra.Command {
 	fs := cmd.Flags()
 	fs.BoolVarP(&detach, "detach", "d", false, "Start execution and print exec ID without waiting")
 	fs.StringVar(&cwd, "cwd", "", "Working directory inside the sandbox")
-	fs.IntVar(&timeoutS, "timeout", 0, "Command timeout in seconds")
+	fs.StringVar(&timeoutSpec, "timeout", "", "Command timeout (e.g. 60s, 10m)")
 	fs.StringArrayVar(&envPairs, "env", nil, "Environment variable KEY=VALUE (repeatable)")
 	fs.StringVar(&user, "user", "", "Guest OS username")
 	fs.StringVar(&idempotencyKey, "idempotency-key", "", "Idempotency-Key for safe retries")
@@ -695,7 +745,6 @@ func boxNetworkCmd(a *app) *cobra.Command {
 	var (
 		network    string
 		allowHosts []string
-		wait       bool
 		asJSON     bool
 	)
 	cmd := &cobra.Command{
@@ -714,15 +763,11 @@ func boxNetworkCmd(a *app) *cobra.Command {
 				empty := []string{}
 				req.AllowedHosts = &empty
 			}
-			waitS := 0.0
-			if wait {
-				waitS = 25.0
-			}
 			c, err := a.client()
 			if err != nil {
 				return err
 			}
-			res, err := c.SetSandboxNetwork(cmd.Context(), args[0], req, waitS)
+			res, err := c.SetSandboxNetwork(cmd.Context(), args[0], req, 25.0)
 			if err != nil {
 				return err
 			}
@@ -742,13 +787,12 @@ func boxNetworkCmd(a *app) *cobra.Command {
 	cmd.Flags().StringVar(&network, "network", "", "Target network mode: gateway or none (required)")
 	_ = cmd.MarkFlagRequired("network")
 	cmd.Flags().StringArrayVar(&allowHosts, "allow-host", nil, "Allowed egress hostname pattern (repeatable)")
-	cmd.Flags().BoolVar(&wait, "wait", false, "Wait up to 25s for the guest firewall to confirm the policy")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output network policy response as JSON")
 	return cmd
 }
 
 func boxPackageSetCmd(a *app) *cobra.Command {
-	var timeoutS int
+	var timeoutSpec string
 	cmd := &cobra.Command{
 		Use:       "package-set <BOX> <accelerator|docker>",
 		Short:     "Install a base package set inside a running sandbox-vm",
@@ -758,6 +802,10 @@ func boxPackageSetCmd(a *app) *cobra.Command {
 			boxID, preset := args[0], args[1]
 			if preset != "accelerator" && preset != "docker" {
 				return fmt.Errorf("unsupported package set %q (expected accelerator or docker)", preset)
+			}
+			timeoutS, err := parseTimeoutSeconds(timeoutSpec)
+			if err != nil {
+				return fmt.Errorf("--timeout: %w", err)
 			}
 			c, err := a.client()
 			if err != nil {
@@ -780,7 +828,7 @@ func boxPackageSetCmd(a *app) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().IntVar(&timeoutS, "timeout", 1800, "Install timeout in seconds")
+	cmd.Flags().StringVar(&timeoutSpec, "timeout", "30m", "Install timeout (e.g. 30m)")
 	return cmd
 }
 

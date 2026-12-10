@@ -17,11 +17,9 @@ var nodeNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 
 func enrollCommand(a *app) *cobra.Command {
 	var (
-		org          string
-		project      string
-		reissue      bool
-		printCommand bool
-		asJSON       bool
+		org     string
+		reissue bool
+		asJSON  bool
 	)
 	cmd := &cobra.Command{
 		Use:   "enroll <NODE_NAME>",
@@ -40,10 +38,7 @@ func enrollCommand(a *app) *cobra.Command {
 			if org != "" {
 				req.Org = &org
 			}
-			effProject := project
-			if effProject == "" {
-				effProject = a.project
-			}
+			effProject := a.project
 			if effProject == "" {
 				effProject = c.Project()
 			}
@@ -68,15 +63,12 @@ func enrollCommand(a *app) *cobra.Command {
 			); err != nil {
 				return err
 			}
-			_ = printCommand
 			tail := fmt.Sprintf("enroll --endpoint %s --ticket %s", shellQuote(res.Endpoint), shellQuote(res.EnrollTicket))
 			_, err = fmt.Fprintf(out, "\nRun on your Linux GPU host:\n  pip install -U rsibox && sudo \"$(command -v rsibox)\" %s\n  # or with uv:\n  uv tool install -U rsibox && sudo \"$(command -v rsibox)\" %s\n", tail, tail)
 			return err
 		},
 	}
 	fs := cmd.Flags()
-	fs.BoolVar(&printCommand, "print-command", false, "Mint a ticket and print the host enrollment command")
-	fs.StringVar(&project, "project", "", "Project slug to bind the enrolled node to")
 	fs.StringVar(&org, "org", "", "Organization slug (defaults to your active team)")
 	fs.BoolVar(&reissue, "reissue", false, "Issue a fresh one-time ticket for an existing node")
 	fs.BoolVar(&asJSON, "json", false, "Output enrollment ticket response as JSON")
@@ -90,9 +82,8 @@ func nodesCommand(a *app) *cobra.Command {
 	}
 
 	var (
-		listOrg     string
-		listProject string
-		listJSON    bool
+		listOrg  string
+		listJSON bool
 	)
 	listCmd := &cobra.Command{
 		Use:     "list",
@@ -104,13 +95,9 @@ func nodesCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			proj := listProject
-			if proj == "" {
-				proj = a.project
-			}
 			res, err := c.ListEnrolledNodes(cmd.Context(), &rsibox.ListEnrolledNodesOptions{
 				Org:     listOrg,
-				Project: proj,
+				Project: a.project,
 			})
 			if err != nil {
 				return err
@@ -157,7 +144,6 @@ func nodesCommand(a *app) *cobra.Command {
 		},
 	}
 	listCmd.Flags().StringVar(&listOrg, "org", "", "Filter by organization slug")
-	listCmd.Flags().StringVar(&listProject, "project", "", "Filter by project slug")
 	listCmd.Flags().BoolVar(&listJSON, "json", false, "Output enrolled nodes as JSON")
 
 	var (

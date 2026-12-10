@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 	"unicode"
 
 	rsibox "github.com/BakeLab/inf_rsibox_sdk/go"
@@ -229,10 +230,20 @@ func writeTable(w io.Writer, headers []string, rows [][]string) error {
 	return tw.Flush()
 }
 
+func writeKeyValues(w io.Writer, pairs [][2]string) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	for _, p := range pairs {
+		if _, err := fmt.Fprintf(tw, "%s:\t%s\n", p[0], p[1]); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
+}
+
 func parseSizeMiB(raw string) (int64, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return 0, errors.New("size cannot be empty")
+		return 0, errors.New("size cannot be empty (expected e.g. 8GiB, 4096MiB, or 50GB)")
 	}
 	i := 0
 	for i < len(s) && ((s[i] >= '0' && s[i] <= '9') || s[i] == '.') {
@@ -242,7 +253,7 @@ func parseSizeMiB(raw string) (int64, error) {
 	unit := strings.ToLower(strings.TrimSpace(s[i:]))
 	val, err := strconv.ParseFloat(numStr, 64)
 	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
-		return 0, fmt.Errorf("invalid size %q", raw)
+		return 0, fmt.Errorf("invalid size %q (expected positive size like 8GiB, 4096MiB, or 50GB)", raw)
 	}
 	var mib float64
 	switch unit {
@@ -264,6 +275,34 @@ func parseSizeMiB(raw string) (int64, error) {
 		return 0, fmt.Errorf("size %q must be at least 1 MiB", raw)
 	}
 	return out, nil
+}
+
+func parseTimeoutSeconds(raw string) (int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, errors.New("timeout cannot be empty (e.g. 60s, 10m)")
+	}
+	if n, err := strconv.Atoi(s); err == nil {
+		if n < 1 {
+			return 0, fmt.Errorf("invalid timeout %q: must be positive", raw)
+		}
+		return n, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid timeout %q (expected duration like 60s, 10m, or integer seconds)", raw)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("invalid timeout %q: must be positive", raw)
+	}
+	if d < time.Second || d%time.Second != 0 {
+		return 0, fmt.Errorf("invalid timeout %q: must be a whole number of seconds (at least 1s)", raw)
+	}
+	secs := int64(d / time.Second)
+	if secs > math.MaxInt {
+		return 0, fmt.Errorf("invalid timeout %q: out of range", raw)
+	}
+	return int(secs), nil
 }
 
 func shellQuote(s string) string {

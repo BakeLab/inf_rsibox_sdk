@@ -22,17 +22,21 @@ import (
 const testAPIKey = "rsi_test_cli_unit_0123456789abcdef"
 
 type mockGateway struct {
-	mu              sync.Mutex
-	server          *httptest.Server
-	devicePolls     int
-	signedOut       bool
-	lastProjectHdr  string
-	lastIdempKey    string
-	sandboxNetwork  string
-	allowedHosts    []string
-	uploadedFiles   map[string][]byte
-	execCalls       int
-	sandboxWaitDone bool
+	mu                sync.Mutex
+	server            *httptest.Server
+	devicePolls       int
+	signedOut         bool
+	lastProjectHdr    string
+	lastIdempKey      string
+	lastExecTimeoutS  *int
+	lastNetworkWaitS  string
+	lastNodesProject  string
+	lastEnrollProject string
+	sandboxNetwork    string
+	allowedHosts      []string
+	uploadedFiles     map[string][]byte
+	execCalls         int
+	sandboxWaitDone   bool
 }
 
 func newMockGateway(t *testing.T) *mockGateway {
@@ -221,11 +225,13 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/exec"):
 		var body struct {
-			Cmd []string `json:"cmd"`
+			Cmd      []string `json:"cmd"`
+			TimeoutS *int     `json:"timeout_s"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		mg.mu.Lock()
 		mg.execCalls++
+		mg.lastExecTimeoutS = body.TimeoutS
 		mg.mu.Unlock()
 		writeResp(http.StatusAccepted, map[string]any{"exec_id": "exec_1", "run_id": "run_1"})
 
@@ -301,6 +307,7 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		mg.mu.Lock()
+		mg.lastNetworkWaitS = r.URL.Query().Get("wait_s")
 		mg.sandboxNetwork = req.Network
 		mg.allowedHosts = req.AllowedHosts
 		mg.mu.Unlock()
@@ -319,6 +326,9 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 			Project string `json:"project"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		mg.mu.Lock()
+		mg.lastEnrollProject = req.Project
+		mg.mu.Unlock()
 		proj := req.Project
 		if proj == "" {
 			proj = "default"
@@ -335,6 +345,9 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/nodes":
+		mg.mu.Lock()
+		mg.lastNodesProject = r.URL.Query().Get("project")
+		mg.mu.Unlock()
 		writeResp(http.StatusOK, map[string]any{
 			"items": []map[string]any{
 				{
@@ -520,12 +533,31 @@ func TestBoxLifecycleAndFileTransfer(t *testing.T) {
 		t.Fatalf("unexpected box ls JSON: %s", out)
 	}
 
-	// Get
+	// Get (human summary default + --json raw JSON)
+	out, _, err = runCLI(t, "box", "get", "sb_123")
+	if err != nil {
+		t.Fatalf("box get summary failed: %v", err)
+	}
+	if strings.HasPrefix(strings.TrimSpace(out), "{") {
+		t.Fatalf("box get without --json should output summary, got JSON:\n%s", out)
+	}
+	for _, want := range []string{"ID:", "sb_123", "Name:", "demo-box", "State:", "running", "Region:", "sg", "Resources:", "2 vCPUs, 4 GiB memory, 50 GiB disk", "Network:", "gateway", "Created:"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("box get summary missing %q:\n%s", want, out)
+		}
+	}
+	out, _, err = runCLI(t, "box", "get", "sb_123", "--json=false")
+	if err != nil {
+		t.Fatalf("box get --json=false failed: %v", err)
+	}
+	if strings.HasPrefix(strings.TrimSpace(out), "{") || !strings.Contains(out, "ID:") {
+		t.Fatalf("box get --json=false should output summary, got:\n%s", out)
+	}
 	out, _, err = runCLI(t, "box", "get", "sb_123", "--json")
 	if err != nil {
-		t.Fatalf("box get failed: %v", err)
+		t.Fatalf("box get --json failed: %v", err)
 	}
-	if !strings.Contains(out, `"sb_123"`) {
+	if !strings.HasPrefix(strings.TrimSpace(out), "{") || !strings.Contains(out, `"sb_123"`) {
 		t.Fatalf("unexpected box get JSON: %s", out)
 	}
 
@@ -574,10 +606,16 @@ func TestBoxLifecycleAndFileTransfer(t *testing.T) {
 		t.Fatalf("downloaded bytes = %q, want %q (err=%v)", got, payload, err)
 	}
 
-	// Network + Stop
-	out, _, err = runCLI(t, "box", "network", "sb_123", "--network", "gateway", "--allow-host", "pypi.org", "--wait", "--json")
+	// Network (always confirms with wait_s=25) + Stop
+	out, _, err = runCLI(t, "box", "network", "sb_123", "--network", "gateway", "--allow-host", "pypi.org", "--json")
 	if err != nil || !strings.Contains(out, `"pypi.org"`) {
 		t.Fatalf("box network failed: err=%v out=%s", err, out)
+	}
+	mg.mu.Lock()
+	gotWaitS := mg.lastNetworkWaitS
+	mg.mu.Unlock()
+	if gotWaitS != "25" {
+		t.Fatalf("box network wait_s = %q, want 25", gotWaitS)
 	}
 	out, _, err = runCLI(t, "box", "stop", "sb_123", "--json")
 	if err != nil || !strings.Contains(out, `"terminating"`) {
@@ -588,21 +626,158 @@ func TestBoxLifecycleAndFileTransfer(t *testing.T) {
 func TestEnrollAndNodesList(t *testing.T) {
 	mg := newMockGateway(t)
 	setupCLIEnv(t, mg.server.URL, testAPIKey)
+	t.Setenv("RSIBOX_PROJECT", "default")
 
-	out, _, err := runCLI(t, "enroll", "gpu-worker-1", "--print-command", "--project", "ml-lab")
+	// Persistent --project works after subcommand...
+	out, _, err := runCLI(t, "enroll", "gpu-worker-1", "--project", "ml-lab")
 	if err != nil {
 		t.Fatalf("enroll failed: %v", err)
 	}
 	if !strings.Contains(out, "node_01") || !strings.Contains(out, "bbe_test_ticket_0123456789") || !strings.Contains(out, "rsibox") {
 		t.Fatalf("unexpected enroll output:\n%s", out)
 	}
+	mg.mu.Lock()
+	enrollProj := mg.lastEnrollProject
+	mg.mu.Unlock()
+	if enrollProj != "ml-lab" {
+		t.Fatalf("enroll project = %q, want ml-lab", enrollProj)
+	}
 
+	// ...and before subcommand, and with -p shorthand.
+	_, _, err = runCLI(t, "--project", "ml-lab", "enroll", "gpu-worker-1")
+	if err != nil {
+		t.Fatalf("--project enroll failed: %v", err)
+	}
+	_, _, err = runCLI(t, "enroll", "-p", "ml-lab", "gpu-worker-1")
+	if err != nil {
+		t.Fatalf("enroll -p failed: %v", err)
+	}
+
+	// nodes list without explicit --project must NOT over-filter by RSIBOX_PROJECT.
 	out, _, err = runCLI(t, "nodes", "list", "--json")
 	if err != nil {
 		t.Fatalf("nodes list --json failed: %v", err)
 	}
 	if !strings.Contains(out, `"gpu-worker-1"`) || !strings.Contains(out, `"rtx5080"`) {
 		t.Fatalf("unexpected nodes list JSON:\n%s", out)
+	}
+	mg.mu.Lock()
+	nodesProj := mg.lastNodesProject
+	mg.mu.Unlock()
+	if nodesProj != "" {
+		t.Fatalf("nodes list without --project sent project=%q, want empty", nodesProj)
+	}
+
+	// nodes list with explicit persistent --project / -p in either position filters by project.
+	for _, args := range [][]string{
+		{"--project", "ml-lab", "nodes", "list", "--json"},
+		{"nodes", "list", "--project", "ml-lab", "--json"},
+		{"nodes", "list", "-p", "ml-lab", "--json"},
+	} {
+		mg.mu.Lock()
+		mg.lastNodesProject = ""
+		mg.mu.Unlock()
+		if _, _, err := runCLI(t, args...); err != nil {
+			t.Fatalf("runCLI(%v) failed: %v", args, err)
+		}
+		mg.mu.Lock()
+		got := mg.lastNodesProject
+		mg.mu.Unlock()
+		if got != "ml-lab" {
+			t.Fatalf("runCLI(%v) sent project=%q, want ml-lab", args, got)
+		}
+	}
+}
+
+func TestCLIFlagHygieneAndTimeouts(t *testing.T) {
+	mg := newMockGateway(t)
+	setupCLIEnv(t, mg.server.URL, testAPIKey)
+
+	// Removed internal/redundant/dead flags must be rejected.
+	removedCases := [][]string{
+		{"box", "create", "--memory-limit-mb", "4096"},
+		{"box", "create", "--hardware-profile", "abc123"},
+		{"box", "create", "--memory-mb", "4096"},
+		{"box", "create", "--disk-mb", "51200"},
+		{"box", "network", "sb_123", "--network", "gateway", "--wait"},
+		{"enroll", "gpu-worker-1", "--print-command"},
+	}
+	for _, args := range removedCases {
+		_, _, err := runCLI(t, args...)
+		if err == nil || !strings.Contains(err.Error(), "unknown flag") {
+			t.Fatalf("runCLI(%v) error = %v, want unknown flag error", args, err)
+		}
+	}
+
+	// Empty --memory / --disk gives a clear error.
+	for _, args := range [][]string{
+		{"box", "create", "--memory", ""},
+		{"box", "create", "--disk", "bogus"},
+	} {
+		if _, _, err := runCLI(t, args...); err == nil {
+			t.Fatalf("runCLI(%v) succeeded, want validation error", args)
+		}
+	}
+
+	// box exec --timeout accepts Go durations and bare integer seconds.
+	execTimeoutCases := []struct {
+		raw  string
+		want int
+	}{
+		{"60s", 60},
+		{"10m", 600},
+		{"1h30m", 5400},
+		{"1.5m", 90},
+		{"45", 45},
+	}
+	for _, tc := range execTimeoutCases {
+		mg.mu.Lock()
+		mg.lastExecTimeoutS = nil
+		mg.mu.Unlock()
+		_, _, err := runCLI(t, "box", "exec", "--timeout", tc.raw, "sb_123", "--", "echo", "hi")
+		if err != nil {
+			t.Fatalf("box exec --timeout %q failed: %v", tc.raw, err)
+		}
+		mg.mu.Lock()
+		got := mg.lastExecTimeoutS
+		mg.mu.Unlock()
+		if got == nil || *got != tc.want {
+			t.Fatalf("box exec --timeout %q sent timeout_s=%v, want %d", tc.raw, got, tc.want)
+		}
+	}
+
+	// box package-set --timeout accepts Go durations and bare integer seconds.
+	pkgTimeoutCases := []struct {
+		raw  string
+		want int
+	}{
+		{"30m", 1800},
+		{"120", 120},
+	}
+	for _, tc := range pkgTimeoutCases {
+		mg.mu.Lock()
+		mg.lastExecTimeoutS = nil
+		mg.mu.Unlock()
+		_, _, err := runCLI(t, "box", "package-set", "--timeout", tc.raw, "sb_123", "docker")
+		if err != nil {
+			t.Fatalf("box package-set --timeout %q failed: %v", tc.raw, err)
+		}
+		mg.mu.Lock()
+		got := mg.lastExecTimeoutS
+		mg.mu.Unlock()
+		if got == nil || *got != tc.want {
+			t.Fatalf("box package-set --timeout %q sent timeout_s=%v, want %d", tc.raw, got, tc.want)
+		}
+	}
+
+	// Invalid timeouts are rejected cleanly.
+	for _, bad := range []string{"", "0", "-5", "500ms", "1.5s", "not-a-duration"} {
+		if _, _, err := runCLI(t, "box", "exec", "--timeout", bad, "sb_123", "--", "echo", "hi"); err == nil {
+			t.Fatalf("box exec --timeout %q succeeded, want error", bad)
+		}
+		if _, _, err := runCLI(t, "box", "package-set", "--timeout", bad, "sb_123", "docker"); err == nil {
+			t.Fatalf("box package-set --timeout %q succeeded, want error", bad)
+		}
 	}
 }
 
