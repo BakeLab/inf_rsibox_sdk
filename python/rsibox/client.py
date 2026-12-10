@@ -47,7 +47,7 @@ from .auth import IDEMPOTENCY_KEY_RE, _is_loopback, _token_valid, resolve_config
 from .errors import ExecWaitTimeout, RsiboxAPIError, parse_api_error
 
 _TERMINAL_SANDBOX_STATES = frozenset({"failed", "terminated"})
-_TERMINAL_EXEC_STATES = frozenset({"succeeded", "failed", "cancelled", "timed_out"})
+_TERMINAL_EXEC_STATES = frozenset({"done", "succeeded", "failed", "cancelled", "timed_out"})
 _MAX_RETRY_WAIT_S = 25.0
 _CHUNK_SIZE = 65536
 _ARCH_X86_HOSTS = ("geo.mirror.pkgbuild.com", "archive.archlinux.org")

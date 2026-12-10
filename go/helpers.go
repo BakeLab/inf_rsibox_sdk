@@ -32,7 +32,7 @@ func isTerminalSandboxState(state string) bool {
 
 func isTerminalExecState(state string) bool {
 	switch state {
-	case "succeeded", "failed", "cancelled", "timed_out":
+	case "done", "succeeded", "failed", "cancelled", "timed_out":
 		return true
 	default:
 		return false

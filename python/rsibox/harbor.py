@@ -68,7 +68,7 @@ else:
 
 _DEFAULT_WORKDIR = "/workspace"
 _TERMINAL_SANDBOX_STATES = frozenset({"failed", "terminated"})
-_TERMINAL_EXEC_STATES = frozenset({"succeeded", "failed", "cancelled", "timed_out"})
+_TERMINAL_EXEC_STATES = frozenset({"done", "succeeded", "failed", "cancelled", "timed_out"})
 _PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+@._-]*")
 _NETWORK_MODES = {
     NetworkMode.PUBLIC: SandboxNetworkMode.gateway,

@@ -64,7 +64,7 @@ export interface DownloadFileResult {
 }
 
 const TERMINAL_SANDBOX_STATES = new Set(["failed", "terminated"]);
-const TERMINAL_EXEC_STATES = new Set(["succeeded", "failed", "cancelled", "timed_out"]);
+const TERMINAL_EXEC_STATES = new Set(["done", "succeeded", "failed", "cancelled", "timed_out"]);
 const MAX_RETRY_WAIT_MS = 25_000;
 const ARCH_X86_HOSTS = ["geo.mirror.pkgbuild.com", "archive.archlinux.org"];
 const ARCH_ARM_HOSTS = ["mirror.archlinuxarm.org", "*.mirror.archlinuxarm.org"];
