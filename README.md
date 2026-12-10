@@ -4,7 +4,8 @@ Official OpenAPI contract and zero-dependency client SDKs for the public RSIBox 
 
 - **OpenAPI specification**: [`openapi/rsibox.openapi.yaml`](openapi/rsibox.openapi.yaml) (25 public operations across `/compute/*`, `/v1/*`, and `/v1/nodes*`)
 - **Go SDK**: [`go/`](go/) (`github.com/BakeLab/inf_rsibox_sdk/go`, Go 1.24+, stdlib only)
-- **Python SDK**: [`python/`](python/) (`rsibox`, Python 3.11+, zero runtime dependencies, optional `harbor` extra)
+- **Go CLI**: [`cli/`](cli/) (`github.com/BakeLab/inf_rsibox_sdk/cli`, builds the `rsibox` / `rsi` binary on top of `go/`)
+- **Python SDK & PyPI package**: [`python/`](python/) (`rsibox`, Python 3.11+, bundles both the native `rsibox`/`rsi` CLI and zero-dependency Python SDK, optional `harbor` extra)
 - **TypeScript SDK**: [`typescript/`](typescript/) (`@rsibox/sdk`, Node 20+ / native `fetch`, zero runtime dependencies)
 
 ## Authentication & Project Resolution
