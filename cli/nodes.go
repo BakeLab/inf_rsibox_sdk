@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -56,6 +57,10 @@ func enrollCommand(a *app) *cobra.Command {
 			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), res)
 			}
+			snippet, err := enrollmentBootstrap(res.Endpoint, res.EnrollTicket)
+			if err != nil {
+				return err
+			}
 			out := cmd.OutOrStdout()
 			if _, err := fmt.Fprintf(out, "node_id: %s\nname: %s\norganization: %s\nproject: %s\nendpoint: %s\nexpires_at: %s\n",
 				res.NodeId, res.Name, res.Organization, res.Project, res.Endpoint,
@@ -63,8 +68,7 @@ func enrollCommand(a *app) *cobra.Command {
 			); err != nil {
 				return err
 			}
-			tail := fmt.Sprintf("enroll --endpoint %s --ticket %s", shellQuote(res.Endpoint), shellQuote(res.EnrollTicket))
-			_, err = fmt.Fprintf(out, "\nRun on your Linux GPU host:\n  pip install -U rsibox && sudo \"$(command -v rsibox)\" %s\n  # or with uv:\n  uv tool install -U rsibox && sudo \"$(command -v rsibox)\" %s\n", tail, tail)
+			_, err = fmt.Fprintf(out, "\nRun in a root shell on your Linux GPU host (sudo -i):\n%s\n", snippet)
 			return err
 		},
 	}
@@ -73,6 +77,37 @@ func enrollCommand(a *app) *cobra.Command {
 	fs.BoolVar(&reissue, "reissue", false, "Issue a fresh one-time ticket for an existing node")
 	fs.BoolVar(&asJSON, "json", false, "Output enrollment ticket response as JSON")
 	return cmd
+}
+
+// enrollmentBootstrap follows BB's ticket bootstrap protocol; the ticket is
+// passed through stdin to curl and the updater, never their process arguments.
+func enrollmentBootstrap(endpoint, ticket string) (string, error) {
+	if !regexp.MustCompile(`^bbe_[A-Za-z0-9._-]+$`).MatchString(ticket) || len(ticket) > 256 {
+		return "", errors.New("enrollment returned an invalid one-time ticket")
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(endpoint, "\r\n") {
+		return "", errors.New("enrollment returned an invalid control endpoint")
+	}
+	endpoint = strings.TrimRight(endpoint, "/")
+	tls := "--proto '=https' --tlsv1.3 "
+	if u.Scheme == "http" {
+		tls = ""
+	}
+	return fmt.Sprintf(`(
+  set +ax
+  set -eu
+  umask 077
+  tmp=$(mktemp -d) || exit 1
+  trap 'rm -rf "$tmp"' EXIT INT TERM
+  unset ticket
+  ticket=%s
+  case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) echo "unsupported architecture" >&2; exit 1 ;; esac
+  bin="$tmp/bb-node-update"
+  printf 'header = "Authorization: Bearer %%s"\n' "$ticket" | curl -q %s-fsSL --config - -o "$bin" %s"$arch"
+  chmod 0700 "$bin"
+  printf '%%s\n' "$ticket" | "$bin" bootstrap --control-url %s --enroll-ticket-stdin
+)`, shellQuote(ticket), tls, shellQuote(endpoint+"/v1/nodes/assets/bootstrap/bb-node-update-linux-"), shellQuote(endpoint)), nil
 }
 
 func nodesCommand(a *app) *cobra.Command {

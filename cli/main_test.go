@@ -633,8 +633,11 @@ func TestEnrollAndNodesList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("enroll failed: %v", err)
 	}
-	if !strings.Contains(out, "node_01") || !strings.Contains(out, "bbe_test_ticket_0123456789") || !strings.Contains(out, "rsibox") {
+	if !strings.Contains(out, "node_01") || !strings.Contains(out, "bbe_test_ticket_0123456789") || !strings.Contains(out, "--enroll-ticket-stdin") {
 		t.Fatalf("unexpected enroll output:\n%s", out)
+	}
+	if strings.Contains(out, "enroll --endpoint") || strings.Contains(out, "--ticket ") {
+		t.Fatal("enrollment output invokes unsupported CLI flags")
 	}
 	mg.mu.Lock()
 	enrollProj := mg.lastEnrollProject
