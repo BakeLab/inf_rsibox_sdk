@@ -63,7 +63,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.27.5"
 
       - uses: actions/setup-python@v5
         with:
@@ -117,18 +117,41 @@ jobs:
           TARGET_OS: ${{ matrix.goos }}
         run: |
           python - <<'PY'
-          import glob, os, zipfile
+          import glob, os, pathlib, zipfile
           wheels = glob.glob("dist/rsibox-*.whl")
           assert len(wheels) == 1, f"expected 1 wheel, got {wheels}"
           target_os = os.environ["TARGET_OS"]
           expected = ("rsibox.exe", "rsi.cmd") if target_os == "windows" else ("rsibox", "rsi")
           with zipfile.ZipFile(wheels[0]) as zf:
               names = zf.namelist()
+              binary_name = "rsibox.exe" if target_os == "windows" else "rsibox"
+              binaries = [n for n in names if n.endswith(f".data/scripts/{binary_name}")]
+              assert len(binaries) == 1, f"expected one native CLI, got {binaries}"
+              binary = pathlib.Path(os.environ["RUNNER_TEMP"]) / binary_name
+              binary.write_bytes(zf.read(binaries[0]))
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+                  env.write(f"RSIBOX_RELEASE_BINARY={binary}\n")
           for script in expected:
               assert any(n.endswith(f".data/scripts/{script}") for n in names), f"missing {script} in {names}"
           assert "rsibox/__init__.py" in names, "missing rsibox/__init__.py"
           print(f"Verified {wheels[0]} ({len(names)} entries)")
           PY
+
+      - name: Scan the CLI shipped in the wheel
+        shell: bash
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          if [ "${{ matrix.goarch }}" = "universal2" ]; then
+            for arch in arm64 x86_64; do
+              binary="${RUNNER_TEMP}/rsibox-scan-${arch}"
+              lipo "$RSIBOX_RELEASE_BINARY" -thin "$arch" -output "$binary"
+              go version -m "$binary"
+              govulncheck -mode=binary "$binary"
+            done
+          else
+            go version -m "$RSIBOX_RELEASE_BINARY"
+            govulncheck -mode=binary "$RSIBOX_RELEASE_BINARY"
+          fi
 
       - name: Smoke-test installed wheel (Unix)
         if: matrix.native_smoke && matrix.goos != 'windows'
