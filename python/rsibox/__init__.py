@@ -40,6 +40,8 @@ from ._types import (
     MeResponse,
     NodeEnrollTicketResponse,
     OrganizationSummary,
+    PortConnectionRequest,
+    PortConnectionResponse,
     PriceItem,
     PriceListResponse,
     Project,
@@ -71,6 +73,7 @@ from ._types import (
 )
 from .client import RsiboxClient, RunResult, upload_local_file
 from .errors import ExecWaitTimeout, RsiboxAPIError
+from .ports import PortConnectionError, SandboxPortConnection
 
 __version__ = "1.4.0"
 
@@ -115,6 +118,10 @@ __all__ = [
     "OrganizationSummary",
     "PriceItem",
     "PriceListResponse",
+    "PortConnectionRequest",
+    "PortConnectionResponse",
+    "PortConnectionError",
+    "SandboxPortConnection",
     "Project",
     "ProjectGPUOffers",
     "ProjectLimits",

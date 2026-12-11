@@ -8,6 +8,7 @@ import io
 import json
 import os
 import posixpath
+import re
 import secrets
 import ssl
 import time
@@ -16,6 +17,7 @@ import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, BinaryIO, Literal, Self
+from weakref import WeakSet
 
 from ._types import (
     ComputeHealthResponse,
@@ -31,6 +33,7 @@ from ._types import (
     HardwareListResponse,
     MeResponse,
     NodeEnrollTicketResponse,
+    PortConnectionResponse,
     PriceListResponse,
     ProjectListResponse,
     ProjectOffersResponse,
@@ -46,6 +49,7 @@ from ._types import (
 )
 from .auth import IDEMPOTENCY_KEY_RE, _is_loopback, _token_valid, resolve_config
 from .errors import ExecWaitTimeout, RsiboxAPIError, parse_api_error
+from .ports import SandboxPortConnection
 
 _TERMINAL_SANDBOX_STATES = frozenset({"failed", "terminated"})
 _MAX_RETRY_WAIT_S = 25.0
@@ -275,11 +279,15 @@ class RsiboxClient:
         self.project = cfg.project
         self.timeout_s = timeout_s
         self.max_retries = max_retries
+        self._port_connections: WeakSet[SandboxPortConnection] = WeakSet()
         self._parsed = urllib.parse.urlsplit(self.base_url)
         self._ssl_ctx = ssl.create_default_context() if self._parsed.scheme == "https" else None
 
     def close(self) -> None:
-        """Close any client resources (connections are opened per request)."""
+        """Close active port contexts (ordinary HTTP connections are per request)."""
+        for connection in list(self._port_connections):
+            connection.close()
+        self._port_connections.clear()
 
     def __enter__(self) -> Self:
         return self
@@ -353,6 +361,7 @@ class RsiboxClient:
         compute: bool = True,
         timeout_s: float | None = None,
         idempotency_key: str | None = None,
+        retry: bool = True,
     ) -> Any:
         target = self._encode_path(path, query)
         req_headers = self._build_headers(compute=compute, extra=headers)
@@ -366,7 +375,8 @@ class RsiboxClient:
             req_headers["Content-Type"] = "application/json"
             req_headers["Content-Length"] = str(len(payload))
 
-        for attempt in range(self.max_retries + 1):
+        retries = self.max_retries if retry else 0
+        for attempt in range(retries + 1):
             conn = self._open_conn(timeout_s)
             try:
                 conn.request(method, target, body=payload, headers=req_headers)
@@ -387,7 +397,7 @@ class RsiboxClient:
                 return json.loads(raw.decode("utf-8"))
 
             err = parse_api_error(status, resp_headers, raw, idempotency_key=idempotency_key)
-            if err.is_retryable and attempt < self.max_retries:
+            if err.is_retryable and attempt < retries:
                 delay = min(err.retry_after or 0.0, _MAX_RETRY_WAIT_S)
                 if delay > 0:
                     time.sleep(delay)
@@ -578,6 +588,44 @@ class RsiboxClient:
             compute=True,
             timeout_s=max(self.timeout_s, wait_s + 15.0),
         )
+
+    def create_sandbox_port_connection(
+        self, sandbox_id: str, port: int, *, token: str | None = None, timeout_s: float | None = None,
+    ) -> PortConnectionResponse:
+        """Authorize a private TCP connection, or renew it using its opaque renewal token."""
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError("port must be an integer from 1 to 65535")
+        if not isinstance(sandbox_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", sandbox_id):
+            raise ValueError("sandbox_id must be a canonical sandbox ID")
+        sid = urllib.parse.quote(sandbox_id, safe="")
+        return self._request_json(
+            "POST", f"/compute/v1/sandboxes/{sid}/port-connections",
+            body={"port": port, **({"token": token} if token is not None else {})},
+            compute=True, timeout_s=timeout_s, retry=False,
+        )
+
+    def connect_sandbox_port(
+        self, sandbox_id: str, port: int, *, connect_timeout_s: float = 10.0,
+    ) -> SandboxPortConnection:
+        """Return a loopback TCP forwarding context using direct node connections.
+
+        The node must be reachable (for example over NetBird); no CP data relay
+        or NAT traversal is attempted. Each local connection obtains a fresh
+        ticket. Use the context's check() method to surface background failures.
+        """
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError("port must be an integer from 1 to 65535")
+        if not isinstance(sandbox_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", sandbox_id):
+            raise ValueError("sandbox_id must be a canonical sandbox ID")
+        connection = SandboxPortConnection(
+            lambda: self.create_sandbox_port_connection(sandbox_id, port, timeout_s=connect_timeout_s),
+            f"{sandbox_id}:{port}", connect_timeout_s=connect_timeout_s,
+            renew_ticket=lambda previous: self.create_sandbox_port_connection(
+                sandbox_id, port, token=previous["renew_token"], timeout_s=connect_timeout_s,
+            ),
+        )
+        self._port_connections.add(connection)
+        return connection
 
     def create_sandbox_direct_file_transfer(
         self,
