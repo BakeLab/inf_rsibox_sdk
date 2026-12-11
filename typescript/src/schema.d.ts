@@ -247,6 +247,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/compute/v1/sandboxes/{sandbox_id}/port-connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Authorize or renew a direct sandbox TCP connection
+         * @description Requires existing sandbox access. Returns a single-use ticket for HTTP CONNECT to the node. Verify the TLS peer certificate DER SHA-256 against tls_cert_sha256 before sending the ticket in Proxy-Authorization. This authenticated management channel is available with network=none and does not expose public ingress.
+         */
+        post: operations["createSandboxPortConnection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/me": {
         parameters: {
             query?: never;
@@ -676,6 +696,33 @@ export interface components {
             /** Format: int64 */
             size: number;
             sha256: string;
+        };
+        PortConnectionRequest: {
+            port: number;
+            /** @description Previous opaque renew_token, supplied only when renewing a connection. */
+            token?: string;
+        };
+        PortConnectionResponse: {
+            /** @description HTTPS node origin, with an explicit port and no path, userinfo, query, or fragment. */
+            url: string;
+            /** @description SHA-256 of the exact DER-encoded TLS leaf certificate. The authenticated control plane is the trust root; verify this pin before transmitting any credential. */
+            tls_cert_sha256: string;
+            /** @description Exact sandbox_id:port authority for the HTTP/1.1 CONNECT request and Host header. */
+            authority: string;
+            token: string;
+            /**
+             * Format: date-time
+             * @description Five-minute deadline for presenting this one-use ticket to the node.
+             */
+            expires_at: string;
+            connection_id: string;
+            /** @description Opaque gateway renewal credential bound to the original principal and project. */
+            renew_token: string;
+            /**
+             * Format: date-time
+             * @description Node-enforced thirty-minute lease. Renew every ten minutes without reconnecting.
+             */
+            lease_expires_at: string;
         };
         /** @description Requests a short-lived direct-to-node file transfer ticket for a running sandbox. */
         DirectFileTransferRequest: {
@@ -1409,6 +1456,41 @@ export interface operations {
             404: components["responses"]["ComputeError"];
             409: components["responses"]["ComputeError"];
             429: components["responses"]["ComputeError"];
+            500: components["responses"]["ComputeError"];
+        };
+    };
+    createSandboxPortConnection: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description RSIBox project slug. Defaults to the key's bound project or "default". */
+                "X-Breadboard-Project"?: components["parameters"]["ProjectHeader"];
+            };
+            path: {
+                sandbox_id: components["parameters"]["SandboxID"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PortConnectionRequest"];
+            };
+        };
+        responses: {
+            /** @description A one-connection authorization; never cache or follow redirects. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PortConnectionResponse"];
+                };
+            };
+            400: components["responses"]["ComputeError"];
+            401: components["responses"]["ComputeError"];
+            403: components["responses"]["ComputeError"];
+            404: components["responses"]["ComputeError"];
+            409: components["responses"]["ComputeError"];
             500: components["responses"]["ComputeError"];
         };
     };

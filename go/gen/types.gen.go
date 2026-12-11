@@ -8,7 +8,9 @@ import (
 )
 
 const (
-	BearerAuthScopes = "bearerAuth.Scopes"
+	BearerAuthScopes       = "bearerAuth.Scopes"
+	ProjectSelectionScopes = "projectSelection.Scopes"
+	UserBearerScopes       = "userBearer.Scopes"
 )
 
 // Defines values for AcceleratorClass.
@@ -353,6 +355,37 @@ type OrganizationSummary struct {
 	Name             string  `json:"name"`
 	Role             *string `json:"role"`
 	Slug             string  `json:"slug"`
+}
+
+// PortConnectionRequest defines model for PortConnectionRequest.
+type PortConnectionRequest struct {
+	Port int `json:"port"`
+
+	// Token Previous opaque renew_token, supplied only when renewing a connection.
+	Token *string `json:"token,omitempty"`
+}
+
+// PortConnectionResponse defines model for PortConnectionResponse.
+type PortConnectionResponse struct {
+	// Authority Exact sandbox_id:port authority for the HTTP/1.1 CONNECT request and Host header.
+	Authority    string `json:"authority"`
+	ConnectionId string `json:"connection_id"`
+
+	// ExpiresAt Five-minute deadline for presenting this one-use ticket to the node.
+	ExpiresAt time.Time `json:"expires_at"`
+
+	// LeaseExpiresAt Node-enforced thirty-minute lease. Renew every ten minutes without reconnecting.
+	LeaseExpiresAt time.Time `json:"lease_expires_at"`
+
+	// RenewToken Opaque gateway renewal credential bound to the original principal and project.
+	RenewToken string `json:"renew_token"`
+
+	// TlsCertSha256 SHA-256 of the exact DER-encoded TLS leaf certificate. The authenticated control plane is the trust root; verify this pin before transmitting any credential.
+	TlsCertSha256 string `json:"tls_cert_sha256"`
+	Token         string `json:"token"`
+
+	// Url HTTPS node origin, with an explicit port and no path, userinfo, query, or fragment.
+	Url string `json:"url"`
 }
 
 // PriceItem defines model for PriceItem.
@@ -726,6 +759,12 @@ type SetSandboxNetworkParams struct {
 	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
 }
 
+// CreateSandboxPortConnectionParams defines parameters for CreateSandboxPortConnection.
+type CreateSandboxPortConnectionParams struct {
+	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
+	XBreadboardProject *ProjectHeader `json:"X-Breadboard-Project,omitempty"`
+}
+
 // StopSandboxParams defines parameters for StopSandbox.
 type StopSandboxParams struct {
 	// XBreadboardProject RSIBox project slug. Defaults to the key's bound project or "default".
@@ -781,6 +820,9 @@ type CreateSandboxDirectFileTransferJSONRequestBody = DirectFileTransferRequest
 
 // SetSandboxNetworkJSONRequestBody defines body for SetSandboxNetwork for application/json ContentType.
 type SetSandboxNetworkJSONRequestBody = SandboxNetworkRequest
+
+// CreateSandboxPortConnectionJSONRequestBody defines body for CreateSandboxPortConnection for application/json ContentType.
+type CreateSandboxPortConnectionJSONRequestBody = PortConnectionRequest
 
 // CreateNodeEnrollTicketJSONRequestBody defines body for CreateNodeEnrollTicket for application/json ContentType.
 type CreateNodeEnrollTicketJSONRequestBody = CreateNodeEnrollTicketRequest

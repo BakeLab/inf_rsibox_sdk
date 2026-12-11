@@ -536,7 +536,50 @@ paths:
         '500':
           $ref: '#/components/responses/ComputeError'
 
+  /compute/v1/sandboxes/{sandbox_id}/port-connections:
+    post:
+      tags:
+        - Sandboxes
+      summary: Authorize or renew a direct sandbox TCP connection
+      description: Requires existing sandbox access. Returns a single-use ticket for HTTP CONNECT to the
+        node. Verify the TLS peer certificate DER SHA-256 against tls_cert_sha256 before sending the
+        ticket in Proxy-Authorization. This authenticated management channel is available with
+        network=none and does not expose public ingress.
+      operationId: createSandboxPortConnection
+      parameters:
+        - $ref: "#/components/parameters/ProjectHeader"
+        - $ref: "#/components/parameters/SandboxID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PortConnectionRequest"
+      responses:
+        "200":
+          description: A one-connection authorization; never cache or follow redirects.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PortConnectionResponse"
+        "400":
+          $ref: "#/components/responses/ComputeError"
+        "401":
+          $ref: "#/components/responses/ComputeError"
+        "403":
+          $ref: "#/components/responses/ComputeError"
+        "404":
+          $ref: "#/components/responses/ComputeError"
+        "409":
+          $ref: "#/components/responses/ComputeError"
+        "500":
+          $ref: "#/components/responses/ComputeError"
+      security:
+        - userBearer: []
+          projectSelection: []
+
   # ── Discovery (/v1/*) ───────────────────────────────────────────────────────
+
 
   /v1/me:
     get:
@@ -1429,6 +1472,60 @@ components:
           format: int64
         sha256:
           type: string
+
+    PortConnectionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - port
+      properties:
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        token:
+          type: string
+          minLength: 1
+          maxLength: 8192
+          description: Previous opaque renew_token, supplied only when renewing a connection.
+    PortConnectionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - url
+        - tls_cert_sha256
+        - authority
+        - token
+        - expires_at
+        - connection_id
+        - renew_token
+        - lease_expires_at
+      properties:
+        url:
+          type: string
+          description: HTTPS node origin, with an explicit port and no path, userinfo, query, or fragment.
+        tls_cert_sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: SHA-256 of the exact DER-encoded TLS leaf certificate. The authenticated control plane
+            is the trust root; verify this pin before transmitting any credential.
+        authority:
+          type: string
+          description: Exact sandbox_id:port authority for the HTTP/1.1 CONNECT request and Host header.
+        token:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+          description: Five-minute deadline for presenting this one-use ticket to the node.
+        connection_id: {type: string}
+        renew_token:
+          type: string
+          description: Opaque gateway renewal credential bound to the original principal and project.
+        lease_expires_at:
+          type: string
+          format: date-time
+          description: Node-enforced thirty-minute lease. Renew every ten minutes without reconnecting.
 
     DirectFileTransferRequest:
       type: object

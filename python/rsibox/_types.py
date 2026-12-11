@@ -283,6 +283,22 @@ class FileDownloadReceipt(TypedDict):
     sha256: str
 
 
+class PortConnectionRequest(TypedDict):
+    port: int
+    token: NotRequired[str]
+
+
+class PortConnectionResponse(TypedDict):
+    url: str
+    tls_cert_sha256: str
+    authority: str
+    token: str
+    expires_at: str
+    connection_id: str
+    renew_token: str
+    lease_expires_at: str
+
+
 class DirectFileTransferRequest(TypedDict):
     op: Literal["put", "get"]
     path: str
@@ -515,6 +531,8 @@ __all__ = [
     "ExecOutputResponse",
     "FilePutResponse",
     "FileDownloadReceipt",
+    "PortConnectionRequest",
+    "PortConnectionResponse",
     "DirectFileTransferRequest",
     "DirectFileTransferResponse",
     "UserSummary",
