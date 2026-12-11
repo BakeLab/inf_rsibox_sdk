@@ -17,7 +17,6 @@ concurrency:
 
 jobs:
   publish:
-    if: github.server_url == 'https://gitea.int.bb.pub'
     runs-on: [self-hosted, linux, x64, bb]
     timeout-minutes: 15
     steps:
