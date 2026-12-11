@@ -2,9 +2,7 @@
 
 All notable user-facing changes to the RSIBox SDK and CLI are documented here.
 
-## [1.4.0] - Unreleased
-
-*Draft release notes — not yet published.*
+## [1.4.0] - 2026-12-11
 
 ### Python SDK
 
@@ -53,4 +51,4 @@ Validation below applies to merged commit `1b240b1`, including the execution-sta
 - Installation smoke tests passed on Linux x86_64, macOS, and Windows.
 - Linux ARM64 was cross-built and scanned; native installation was not tested.
 - Windows smoke tests invoked executables by absolute path; PATH lookup was not tested.
-- The release rehearsal used `publish=false`; its publication job was skipped. **PyPI publication has not occurred.**
+- The release rehearsal used `publish=false`; its publication job was skipped.
