@@ -109,18 +109,21 @@ def node(tmp_path):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     count = 0
+    count_lock = threading.Lock()
 
     def mint():
         nonlocal count
-        count += 1
+        with count_lock:
+            count += 1
+            ticket_number = count
         return {
             "url": f"https://127.0.0.1:{server.server_address[1]}",
             "tls_cert_sha256": hashlib.sha256(
                 ssl.PEM_cert_to_DER_cert(cert.read_text())
             ).hexdigest(),
             "authority": "sb_test:1234",
-            "token": f"dummy-ticket-{count}",
-            "connection_id": f"connection-{count}",
+            "token": f"dummy-ticket-{ticket_number}",
+            "connection_id": f"connection-{ticket_number}",
             "lease_expires_at": (datetime.now(UTC) + timedelta(minutes=30)).isoformat(),
             "expires_at": (datetime.now(UTC) + timedelta(seconds=60)).isoformat(),
         }
