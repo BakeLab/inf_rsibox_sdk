@@ -46,9 +46,11 @@ Review these usages before upgrading applications that depend on the Python SDK.
 
 ### Release Validation
 
-- All eight standard CI checks passed for the enrollment fix ([run 48802055996](https://github.com/BakeLab/rsibox_sdk/actions/runs/48802055996), commit `fafb9f0`).
-- The packaging rehearsal ([run 48785997865](https://github.com/BakeLab/rsibox_sdk/actions/runs/48785997865), commit `cefc5dc`) built all four platform wheels successfully and passed vulnerability scans of their bundled CLI binaries.
+Validation below applies to merged commit `1b240b1`, including the execution-state and node enrollment fixes.
+
+- All eight standard CI checks passed ([run 48803809497](https://github.com/BakeLab/rsibox_sdk/actions/runs/48803809497)).
+- All four platform wheels and the source distribution built successfully in the non-publishing release rehearsal ([run 48804046411](https://github.com/BakeLab/rsibox_sdk/actions/runs/48804046411)). Scans of the actual bundled CLI binaries passed, including both macOS universal2 slices.
 - Installation smoke tests passed on Linux x86_64, macOS, and Windows.
 - Linux ARM64 was cross-built and scanned; native installation was not tested.
 - Windows smoke tests invoked executables by absolute path; PATH lookup was not tested.
-- A fresh `publish=false` rehearsal for merged commit `1b240b1`, including the execution-state and enrollment fixes, is pending ([run 48804046411](https://github.com/BakeLab/rsibox_sdk/actions/runs/48804046411)). The preceding installation/scanning results describe the completed packaging rehearsal, not this pending run. **PyPI publication has not occurred.**
+- The release rehearsal used `publish=false`; its publication job was skipped. **PyPI publication has not occurred.**
