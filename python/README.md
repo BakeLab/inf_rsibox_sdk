@@ -10,6 +10,10 @@ pip install rsibox
 uv tool install rsibox
 ```
 
+Platform wheels include the native CLI. The source distribution (sdist) contains
+only the Python SDK; installing it does not install `rsibox` or `rsi` commands.
+Use a supported platform wheel when you need the CLI.
+
 Optional Harbor adapter (Python 3.12+):
 
 ```bash
