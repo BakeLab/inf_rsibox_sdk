@@ -225,12 +225,14 @@ type ExecOutputResponse struct {
 
 // ExecResponse defines model for ExecResponse.
 type ExecResponse struct {
-	ExecId    string    `json:"exec_id"`
-	ExitCode  *int      `json:"exit_code"`
-	OomKilled *bool     `json:"oom_killed"`
-	RunId     string    `json:"run_id"`
-	SandboxId string    `json:"sandbox_id"`
-	State     ExecState `json:"state"`
+	ExecId    string `json:"exec_id"`
+	ExitCode  *int   `json:"exit_code"`
+	OomKilled *bool  `json:"oom_killed"`
+	RunId     string `json:"run_id"`
+	SandboxId string `json:"sandbox_id"`
+
+	// State Execution lifecycle state; pending is the only non-terminal state.
+	State ExecState `json:"state"`
 }
 
 // ExecSandboxRequest defines model for ExecSandboxRequest.
