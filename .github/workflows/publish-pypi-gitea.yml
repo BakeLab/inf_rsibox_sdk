@@ -1,0 +1,74 @@
+name: Publish PyPI from Gitea release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag containing verified wheels, sdist and SHA256SUMS
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pypi-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.server_url == 'https://gitea.int.bb.pub'
+    runs-on: [self-hosted, linux, x64, bb]
+    timeout-minutes: 15
+    steps:
+      - name: Download verified release assets
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          GITEA_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 - <<'PY'
+          import email, json, os, pathlib, re, tarfile, urllib.request, zipfile
+          tag = os.environ['RELEASE_TAG']
+          assert re.fullmatch(r'v\d+\.\d+\.\d+', tag), 'Expected a stable version tag'
+          base = 'https://gitea.int.bb.pub'
+          def read(url):
+              assert url.startswith(base + '/'), 'Unexpected asset host'
+              request = urllib.request.Request(url, headers={'Authorization': 'token ' + os.environ['GITEA_TOKEN']})
+              with urllib.request.urlopen(request, timeout=120) as response:
+                  return response.read()
+          release = json.loads(read(base + '/api/v1/repos/BakeLab/rsibox_sdk/releases/tags/' + tag))
+          assert release['tag_name'] == tag and not release['draft'] and not release['prerelease']
+          assets = release['assets']
+          names = [a['name'] for a in assets]
+          assert len(names) == len(set(names)) == 6 and 'SHA256SUMS' in names
+          assert sum(n.endswith('.whl') for n in names) == 4
+          assert names.count('rsibox-' + tag[1:] + '.tar.gz') == 1
+          for asset in assets:
+              name = asset['name']
+              assert pathlib.Path(name).name == name and not name.startswith('.')
+              data = read(asset['browser_download_url'])
+              pathlib.Path('dist', name).write_bytes(data)
+              if name == 'SHA256SUMS':
+                  continue
+              if name.endswith('.whl'):
+                  with zipfile.ZipFile(pathlib.Path('dist', name)) as archive:
+                      members = [n for n in archive.namelist() if n.endswith('.dist-info/METADATA')]
+                      assert len(members) == 1
+                      metadata = email.message_from_bytes(archive.read(members[0]))
+              else:
+                  with tarfile.open(pathlib.Path('dist', name)) as archive:
+                      metadata = email.message_from_bytes(archive.extractfile('rsibox-' + tag[1:] + '/PKG-INFO').read())
+              assert metadata['Name'] == 'rsibox' and metadata['Version'] == tag[1:]
+              print('Verified metadata:', name)
+          PY
+          (cd dist && sha256sum --strict --check SHA256SUMS)
+      - name: Validate distributions
+        run: uv run --with twine --no-project python -m twine check dist/*.whl dist/*.tar.gz
+      - name: Publish to PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+          TWINE_NON_INTERACTIVE: '1'
+        run: uv run --with twine --no-project python -m twine upload --repository-url https://upload.pypi.org/legacy/ --disable-progress-bar dist/*.whl dist/*.tar.gz
