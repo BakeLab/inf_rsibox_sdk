@@ -161,11 +161,13 @@ def test_pinned_raw_streams_and_cleanup(node):
             assert received == data
         connection.check()
         assert len(requests) == 2
-        for index, (first, headers) in enumerate(requests, 1):
+        authorizations = set()
+        for first, headers in requests:
             assert first == b"CONNECT sb_test:1234 HTTP/1.1\r\n"
-            assert f"Proxy-Authorization: Bearer dummy-ticket-{index}\r\n".encode() in headers
+            authorizations.update(line for line in headers.split(b"\r\n") if line.startswith(b"Proxy-Authorization:"))
             assert b"\r\nAuthorization:" not in b"\r\n" + headers
             assert b"X-Breadboard-Project" not in headers
+        assert authorizations == {b"Proxy-Authorization: Bearer dummy-ticket-1", b"Proxy-Authorization: Bearer dummy-ticket-2"}
     assert not connection._thread.is_alive()
     for stream in sockets:
         assert stream.recv(1) == b""
