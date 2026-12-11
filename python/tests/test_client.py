@@ -75,6 +75,8 @@ class MockGateway:
         self.requests: list[dict[str, Any]] = []
         self.retry_once_remaining = 0
         self.exec_polls = 0
+        self.exec_state = "done"
+        self.exec_exit_code: int | None = 0
         self.wait_polls = 0
         self.sandbox_network = "none"
         self.sandbox_allowed_hosts: list[str] = []
@@ -228,8 +230,8 @@ class MockGateway:
                             "exec_id": "exec_1",
                             "run_id": "run_1",
                             "sandbox_id": "sb_1",
-                            "state": "succeeded",
-                            "exit_code": 0,
+                            "state": gw.exec_state,
+                            "exit_code": gw.exec_exit_code,
                             "oom_killed": False,
                         },
                     )
@@ -244,7 +246,7 @@ class MockGateway:
                                     "exec_id": "exec_1",
                                     "run_id": "run_1",
                                     "sandbox_id": "sb_1",
-                                    "state": "running",
+                                    "state": "pending",
                                     "exit_code": None,
                                     "oom_killed": None,
                                 },
@@ -264,8 +266,8 @@ class MockGateway:
                                     "exec_id": "exec_1",
                                     "run_id": "run_1",
                                     "sandbox_id": "sb_1",
-                                    "state": "succeeded",
-                                    "exit_code": 0,
+                                    "state": gw.exec_state,
+                                    "exit_code": gw.exec_exit_code,
                                     "oom_killed": False,
                                 },
                                 "stdout": {
@@ -875,3 +877,29 @@ def test_direct_file_transfer_and_fallbacks(gateway: MockGateway) -> None:
     finally:
         gw.close()
         node.close()
+
+
+@pytest.mark.parametrize(
+    ("state", "exit_code"),
+    [("done", 0), ("failed", -124), ("cancelled", None)],
+)
+def test_run_accepts_canonical_terminal_states(
+    gateway: MockGateway, state: str, exit_code: int | None
+) -> None:
+    gateway.exec_state = state
+    gateway.exec_exit_code = exit_code
+    with RsiboxClient(base_url=gateway.base_url, api_key="rsi_test_token_1234567890") as client:
+        result = client.run("sb_1", ["echo", "hello"])
+    assert result.state == state
+    assert result.exit_code == exit_code
+    assert result.stdout == "hello world\n"
+
+
+def test_run_rejects_pending_execution_with_complete_output(gateway: MockGateway) -> None:
+    gateway.exec_state = "pending"
+    gateway.exec_exit_code = None
+    with (
+        RsiboxClient(base_url=gateway.base_url, api_key="rsi_test_token_1234567890") as client,
+        pytest.raises(RuntimeError, match="non-terminal"),
+    ):
+        client.run("sb_1", ["echo", "hello"])

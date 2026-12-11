@@ -54,7 +54,7 @@ from harbor.models.task.config import (
 from harbor.models.trial.config import ResourceMode
 from harbor.models.trial.paths import TrialPaths
 
-from ._types import SandboxNetworkMode
+from ._types import ExecState, SandboxNetworkMode
 from .client import RsiboxClient
 from .errors import ExecWaitTimeout, RsiboxAPIError
 
@@ -68,7 +68,6 @@ else:
 
 _DEFAULT_WORKDIR = "/workspace"
 _TERMINAL_SANDBOX_STATES = frozenset({"failed", "terminated"})
-_TERMINAL_EXEC_STATES = frozenset({"done", "succeeded", "failed", "cancelled", "timed_out"})
 _PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+@._-]*")
 _NETWORK_MODES = {
     NetworkMode.PUBLIC: SandboxNetworkMode.gateway,
@@ -448,7 +447,7 @@ class RsiboxEnvironment(BaseEnvironment):
             execution = page["exec"]
             if execution["exec_id"] != exec_id:
                 raise RuntimeError("RSIBox returned output for a different execution")
-            if page["output_complete"] and execution["state"] not in _TERMINAL_EXEC_STATES:
+            if page["output_complete"] and not ExecState(execution["state"]).terminal:
                 raise RuntimeError("RSIBox marked a pending execution's output complete")
 
             for stream in _OUTPUT_STREAMS:

@@ -173,7 +173,7 @@ func newMockGateway(t *testing.T) (*httptest.Server, *mockGateway) {
 		case r.Method == http.MethodPost && r.URL.Path == "/compute/v1/sandboxes/sb_1/exec":
 			writeJSON(200, map[string]any{"exec_id": "exec_1", "run_id": "run_1"})
 		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/execs/exec_1":
-			writeJSON(200, map[string]any{"exec_id": "exec_1", "run_id": "run_1", "sandbox_id": "sb_1", "state": "succeeded", "exit_code": 0, "oom_killed": false})
+			writeJSON(200, map[string]any{"exec_id": "exec_1", "run_id": "run_1", "sandbox_id": "sb_1", "state": "done", "exit_code": 0, "oom_killed": false})
 		case r.Method == http.MethodGet && r.URL.Path == "/compute/v1/execs/exec_1/output":
 			gw.mu.Lock()
 			gw.execPolls++
@@ -181,14 +181,14 @@ func newMockGateway(t *testing.T) (*httptest.Server, *mockGateway) {
 			gw.mu.Unlock()
 			if polls == 1 {
 				writeJSON(200, map[string]any{
-					"exec":            map[string]any{"exec_id": "exec_1", "run_id": "run_1", "sandbox_id": "sb_1", "state": "running", "exit_code": nil, "oom_killed": nil},
+					"exec":            map[string]any{"exec_id": "exec_1", "run_id": "run_1", "sandbox_id": "sb_1", "state": "pending", "exit_code": nil, "oom_killed": nil},
 					"stdout":          map[string]any{"segments": []any{map[string]any{"id": 1, "ts_ms": 1, "timestamp": "2026-01-01T00:00:00Z", "data": "hello "}}, "next_since": 1},
 					"stderr":          map[string]any{"segments": []any{}, "next_since": 0},
 					"output_complete": false,
 				})
 			} else {
 				writeJSON(200, map[string]any{
-					"exec":            map[string]any{"exec_id": "exec_1", "run_id": "run_1", "sandbox_id": "sb_1", "state": "succeeded", "exit_code": 0, "oom_killed": false},
+					"exec":            map[string]any{"exec_id": "exec_1", "run_id": "run_1", "sandbox_id": "sb_1", "state": "done", "exit_code": 0, "oom_killed": false},
 					"stdout":          map[string]any{"segments": []any{map[string]any{"id": 2, "ts_ms": 2, "timestamp": "2026-01-01T00:00:01Z", "data": "world\n"}}, "next_since": 2},
 					"stderr":          map[string]any{"segments": []any{map[string]any{"id": 1, "ts_ms": 2, "timestamp": "2026-01-01T00:00:01Z", "data": "warn\n"}}, "next_since": 1},
 					"output_complete": true,

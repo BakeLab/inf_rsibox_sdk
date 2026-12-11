@@ -634,11 +634,16 @@ export interface components {
             exec_id: string;
             run_id: string;
         };
+        /**
+         * @description Execution lifecycle state; pending is the only non-terminal state.
+         * @enum {string}
+         */
+        ExecState: "pending" | "done" | "failed" | "cancelled";
         ExecResponse: {
             exec_id: string;
             run_id: string;
             sandbox_id: string;
-            state: string;
+            state: components["schemas"]["ExecState"];
             exit_code: number | null;
             oom_killed: boolean | null;
         };

@@ -234,11 +234,22 @@ class ExecCreatedResponse(TypedDict):
     run_id: str
 
 
+class ExecState(StrEnum):
+    pending = "pending"
+    done = "done"
+    failed = "failed"
+    cancelled = "cancelled"
+
+    @property
+    def terminal(self) -> bool:
+        return self in (ExecState.done, ExecState.failed, ExecState.cancelled,)
+
+
 class ExecResponse(TypedDict):
     exec_id: str
     run_id: str
     sandbox_id: str
-    state: str
+    state: ExecState
     exit_code: int | None
     oom_killed: bool | None
 
@@ -497,6 +508,7 @@ __all__ = [
     "SandboxStopResponse",
     "ExecSandboxRequest",
     "ExecCreatedResponse",
+    "ExecState",
     "ExecResponse",
     "LogSegment",
     "LogPage",
