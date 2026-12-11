@@ -74,6 +74,14 @@ for (const [name, schema] of Object.entries(schemas)) {
     for (const val of schema.enum) {
       bodyLines.push(`    ${enumMemberName(val)} = ${JSON.stringify(val)}`);
     }
+    if (schema["x-terminal-values"]) {
+      const terminal = schema["x-terminal-values"];
+      if (!Array.isArray(terminal) || terminal.some((value) => !schema.enum.includes(value))) {
+        throw new Error(`Invalid terminal values for ${name}`);
+      }
+      bodyLines.push("", "    @property", "    def terminal(self) -> bool:");
+      bodyLines.push(`        return self in (${terminal.map((value) => `${name}.${enumMemberName(value)}`).join(", ")},)`);
+    }
     bodyLines.push("");
     continue;
   }

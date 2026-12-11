@@ -25,6 +25,7 @@ from ._types import (
     ExecCreatedResponse,
     ExecOutputResponse,
     ExecResponse,
+    ExecState,
     FileDownloadReceipt,
     FilePutResponse,
     HardwareListResponse,
@@ -47,7 +48,6 @@ from .auth import IDEMPOTENCY_KEY_RE, _is_loopback, _token_valid, resolve_config
 from .errors import ExecWaitTimeout, RsiboxAPIError, parse_api_error
 
 _TERMINAL_SANDBOX_STATES = frozenset({"failed", "terminated"})
-_TERMINAL_EXEC_STATES = frozenset({"done", "succeeded", "failed", "cancelled", "timed_out"})
 _MAX_RETRY_WAIT_S = 25.0
 _CHUNK_SIZE = 65536
 _ARCH_X86_HOSTS = ("geo.mirror.pkgbuild.com", "archive.archlinux.org")
@@ -1065,7 +1065,7 @@ class RsiboxClient:
             execution = page["exec"]
             if execution["exec_id"] != exec_id:
                 raise RuntimeError("server returned output for a different execution")
-            if page["output_complete"] and execution["state"] not in _TERMINAL_EXEC_STATES:
+            if page["output_complete"] and not ExecState(execution["state"]).terminal:
                 raise RuntimeError("server marked a non-terminal execution's output complete")
 
             out_page = page["stdout"]

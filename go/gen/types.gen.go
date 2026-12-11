@@ -31,6 +31,14 @@ const (
 	PUT DirectFileTransferResponseMethod = "PUT"
 )
 
+// Defines values for ExecState.
+const (
+	Cancelled ExecState = "cancelled"
+	Done      ExecState = "done"
+	Failed    ExecState = "failed"
+	Pending   ExecState = "pending"
+)
+
 // Defines values for GpuAvailability.
 const (
 	High GpuAvailability = "high"
@@ -217,12 +225,12 @@ type ExecOutputResponse struct {
 
 // ExecResponse defines model for ExecResponse.
 type ExecResponse struct {
-	ExecId    string `json:"exec_id"`
-	ExitCode  *int   `json:"exit_code"`
-	OomKilled *bool  `json:"oom_killed"`
-	RunId     string `json:"run_id"`
-	SandboxId string `json:"sandbox_id"`
-	State     string `json:"state"`
+	ExecId    string    `json:"exec_id"`
+	ExitCode  *int      `json:"exit_code"`
+	OomKilled *bool     `json:"oom_killed"`
+	RunId     string    `json:"run_id"`
+	SandboxId string    `json:"sandbox_id"`
+	State     ExecState `json:"state"`
 }
 
 // ExecSandboxRequest defines model for ExecSandboxRequest.
@@ -233,6 +241,9 @@ type ExecSandboxRequest struct {
 	TimeoutS *int               `json:"timeout_s,omitempty"`
 	User     *string            `json:"user,omitempty"`
 }
+
+// ExecState Execution lifecycle state; pending is the only non-terminal state.
+type ExecState string
 
 // FileDownloadReceipt defines model for FileDownloadReceipt.
 type FileDownloadReceipt struct {

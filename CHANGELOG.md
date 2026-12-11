@@ -11,4 +11,5 @@ All notable user-facing changes to the RSIBox SDK and CLI are documented here.
 - **Prebuilt cross-platform CLI wheels**: `pip install rsibox` bundles native `rsibox` and `rsi` binaries for Linux (`x86_64`, `aarch64`), macOS (`universal2`), and Windows (`amd64`).
 
 ### Fixed
+- Restored the public Python `ExecState` enum, its `terminal` property, and imports from `rsibox.wire`. Define execution states in OpenAPI as `pending`, `done`, `failed`, and `cancelled`; align SDK helpers and CLI handling with this contract. Timeouts are failures, not a separate execution state.
 - Unified command execution terminal-state handling across SDK clients and CLI commands.

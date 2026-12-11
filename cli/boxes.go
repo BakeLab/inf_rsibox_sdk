@@ -546,7 +546,7 @@ func boxExecCmd(a *app) *cobra.Command {
 			if res.ExitCode != nil && *res.ExitCode != 0 {
 				return &exitError{code: *res.ExitCode}
 			}
-			if res.State != "succeeded" && res.ExitCode == nil {
+			if res.State != string(gen.Done) && res.ExitCode == nil {
 				return &exitError{code: 1}
 			}
 			return nil

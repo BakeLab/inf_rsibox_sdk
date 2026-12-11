@@ -243,7 +243,7 @@ func (mg *mockGateway) handle(w http.ResponseWriter, r *http.Request) {
 				"exec_id":    execID,
 				"run_id":     "run_1",
 				"sandbox_id": "sb_123",
-				"state":      "succeeded",
+				"state":      "done",
 				"exit_code":  0,
 				"oom_killed": false,
 			},

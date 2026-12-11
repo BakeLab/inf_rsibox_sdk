@@ -20,6 +20,7 @@ export type {
   ExecCreatedResponse,
   ExecOutputResponse,
   ExecResponse,
+  ExecState,
   ExecSandboxRequest,
   FileDownloadReceipt,
   FilePutResponse,

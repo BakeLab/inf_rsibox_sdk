@@ -1344,6 +1344,12 @@ components:
         run_id:
           type: string
 
+    ExecState:
+      type: string
+      description: Execution lifecycle state; pending is the only non-terminal state.
+      enum: [pending, done, failed, cancelled]
+      x-terminal-values: [done, failed, cancelled]
+
     ExecResponse:
       type: object
       required: [exec_id, run_id, sandbox_id, state, exit_code, oom_killed]
@@ -1355,7 +1361,7 @@ components:
         sandbox_id:
           type: string
         state:
-          type: string
+          $ref: '#/components/schemas/ExecState'
         exit_code:
           type: integer
           nullable: true

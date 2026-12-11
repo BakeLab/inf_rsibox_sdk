@@ -30,9 +30,9 @@ func isTerminalSandboxState(state string) bool {
 	return state == "failed" || state == "terminated"
 }
 
-func isTerminalExecState(state string) bool {
+func isTerminalExecState(state gen.ExecState) bool {
 	switch state {
-	case "done", "succeeded", "failed", "cancelled", "timed_out":
+	case gen.Done, gen.Failed, gen.Cancelled:
 		return true
 	default:
 		return false
@@ -186,7 +186,7 @@ func (c *Client) RunCommand(ctx context.Context, sandboxID string, req gen.ExecS
 			return RunResult{
 				ExecID:    page.Exec.ExecId,
 				RunID:     page.Exec.RunId,
-				State:     page.Exec.State,
+				State:     string(page.Exec.State),
 				ExitCode:  page.Exec.ExitCode,
 				OOMKilled: page.Exec.OomKilled,
 				Stdout:    stdoutBuf.String(),

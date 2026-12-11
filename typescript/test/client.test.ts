@@ -158,7 +158,7 @@ describe("RsiboxClient (TypeScript)", () => {
             exec_id: "exec_1",
             run_id: "run_1",
             sandbox_id: "sb_1",
-            state: "succeeded",
+            state: "done",
             exit_code: 0,
             oom_killed: false,
           });
@@ -167,14 +167,14 @@ describe("RsiboxClient (TypeScript)", () => {
           execPolls++;
           if (execPolls === 1) {
             return sendJson(200, {
-              exec: { exec_id: "exec_1", run_id: "run_1", sandbox_id: "sb_1", state: "running", exit_code: null, oom_killed: null },
+              exec: { exec_id: "exec_1", run_id: "run_1", sandbox_id: "sb_1", state: "pending", exit_code: null, oom_killed: null },
               stdout: { segments: [{ id: 1, ts_ms: 1, timestamp: "2026-01-01T00:00:00Z", data: "hi " }], next_since: 1 },
               stderr: { segments: [], next_since: 0 },
               output_complete: false,
             });
           }
           return sendJson(200, {
-            exec: { exec_id: "exec_1", run_id: "run_1", sandbox_id: "sb_1", state: "succeeded", exit_code: 0, oom_killed: false },
+            exec: { exec_id: "exec_1", run_id: "run_1", sandbox_id: "sb_1", state: "done", exit_code: 0, oom_killed: false },
             stdout: { segments: [{ id: 2, ts_ms: 2, timestamp: "2026-01-01T00:00:01Z", data: "there\n" }], next_since: 2 },
             stderr: { segments: [{ id: 1, ts_ms: 2, timestamp: "2026-01-01T00:00:01Z", data: "err\n" }], next_since: 1 },
             output_complete: true,
