@@ -14,12 +14,13 @@
     }
   },
   "files": [
-    "dist/src"
+    "dist/src",
+    "LICENSE"
   ],
   "scripts": {
     "generate": "openapi-typescript ../openapi/rsibox.openapi.yaml -o src/schema.d.ts",
     "typecheck": "tsc --noEmit",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node -e \"require('node:fs').copyFileSync('src/schema.d.ts', 'dist/src/schema.d.ts')\"",
     "test": "tsc && node --test dist/test/*.test.js"
   },
   "devDependencies": {

@@ -62,6 +62,9 @@ for script in expected_scripts:
         raise SystemExit(f"missing {script} in wheel: {names}")
 if "rsibox/__init__.py" not in names:
     raise SystemExit(f"missing rsibox/__init__.py in wheel: {names}")
+for license_file in ("LICENSE", "THIRD_PARTY_NOTICES"):
+    if not any(n.endswith(f".dist-info/licenses/{license_file}") for n in names):
+        raise SystemExit(f"missing {license_file} in wheel")
 print(f"wheel archive OK ({len(names)} entries)")
 PY
 
